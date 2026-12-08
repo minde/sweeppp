@@ -590,6 +590,8 @@ namespace {
 enum FrameFlags : std::uint8_t {
     kPassComplete = 1U << 0U,
     kKeyframe = 1U << 1U,
+    kDetail = 1U << 2U,
+    kHasDetail = 1U << 3U,
 };
 
 enum class LevelEncoding : std::uint8_t {
@@ -601,6 +603,38 @@ enum class LevelEncoding : std::uint8_t {
 };
 
 } // namespace
+
+void resamplePeak(double srcStartHz, double srcBinWidthHz, const float* src, std::size_t srcCount,
+                  double dstStartHz, double dstBinWidthHz, float* dst, std::size_t dstCount,
+                  bool onlyCovered) {
+    if (srcCount == 0 || dstCount == 0 || !(srcBinWidthHz > 0.0) || !(dstBinWidthHz > 0.0)) {
+        return;
+    }
+    const double srcStopHz = srcStartHz + srcBinWidthHz * static_cast<double>(srcCount);
+    // A hair of slack so bins that meet exactly (the usual case: the detail
+    // grid is cut on the node's bin boundaries) are not lost to rounding.
+    const double slack = std::min(srcBinWidthHz, dstBinWidthHz) * 1e-6;
+    for (std::size_t i = 0; i < dstCount; ++i) {
+        const double lowHz = dstStartHz + dstBinWidthHz * static_cast<double>(i);
+        const double highHz = lowHz + dstBinWidthHz;
+        if (onlyCovered && (lowHz < srcStartHz - slack || highHz > srcStopHz + slack)) {
+            continue;
+        }
+        const double firstPos = (lowHz - srcStartHz) / srcBinWidthHz;
+        const double lastPos = (highHz - srcStartHz) / srcBinWidthHz;
+        if (lastPos <= 0.0 || firstPos >= static_cast<double>(srcCount)) {
+            continue;
+        }
+        const auto first = static_cast<std::size_t>(std::max(0.0, std::floor(firstPos + 1e-9)));
+        auto last = static_cast<std::size_t>(std::max(0.0, std::ceil(lastPos - 1e-9)));
+        last = std::clamp<std::size_t>(last, first + 1, srcCount);
+        float peak = src[first];
+        for (std::size_t j = first + 1; j < last; ++j) {
+            peak = std::max(peak, src[j]);
+        }
+        dst[i] = peak;
+    }
+}
 
 Message encodeFrame(const QuantisedFrame& frame, bool compress) {
     std::vector<std::byte> out;
@@ -618,9 +652,16 @@ Message encodeFrame(const QuantisedFrame& frame, bool compress) {
     if (frame.keyframe) {
         flags |= kKeyframe;
     }
+    if (frame.detail) {
+        flags |= kDetail;
+    }
+    if (frame.hasDetail) {
+        flags |= kHasDetail;
+    }
     sweeps::writeU8(out, flags);
     sweeps::writeF64(out, frame.startHz);
     sweeps::writeF64(out, frame.binWidthHz);
+    sweeps::writeF64(out, frame.sourceBinWidthHz);
     sweeps::writeU32(out, frame.averageCount);
     sweeps::writeF32(out, frame.clippedFraction);
     sweeps::writeF32(out, frame.originDb);
@@ -686,6 +727,7 @@ Result<QuantisedFrame> decodeFrame(const Message& message) {
     SWEEPPP_READ(flags, readU8);
     SWEEPPP_READ(frame.startHz, readF64);
     SWEEPPP_READ(frame.binWidthHz, readF64);
+    SWEEPPP_READ(frame.sourceBinWidthHz, readF64);
     SWEEPPP_READ(frame.averageCount, readU32);
     SWEEPPP_READ(frame.clippedFraction, readF32);
     SWEEPPP_READ(frame.originDb, readF32);
@@ -698,6 +740,8 @@ Result<QuantisedFrame> decodeFrame(const Message& message) {
 
     frame.passComplete = (flags & kPassComplete) != 0;
     frame.keyframe = (flags & kKeyframe) != 0;
+    frame.detail = (flags & kDetail) != 0;
+    frame.hasDetail = (flags & kHasDetail) != 0;
 
     if (count > kMaxMessageBytes || dataBytes > in.remaining() ||
         static_cast<std::uint64_t>(frame.patchOffset) + count > frame.gridBins) {

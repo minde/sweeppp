@@ -11,14 +11,23 @@
 
 [Unit]
 Description=Sweep++ remote node
-Documentation=https://github.com/minde/sweeppp/blob/feat/remote/docs/remote.md
+Documentation=https://github.com/minde/sweeppp/blob/main/docs/remote.md
 # Waits for the network so a VPN address given to --listen exists; the node
 # itself would only fail to bind and be restarted.
 Wants=network-online.target
 After=network-online.target tailscaled.service
+# Never give up restarting: the default start limit would stop trying after a
+# few quick failures, and nobody is there to start it by hand.
+StartLimitIntervalSec=0
 
 [Service]
-Type=simple
+# The node tells systemd when it is listening (READY=1) and keeps telling it
+# it is alive (WATCHDOG=1, a few times a second) from its main loop.
+Type=notify
+NotifyAccess=main
+# If those heartbeats stop for this long -- the node hung inside a USB call,
+# which nothing in the process can undo -- systemd kills and restarts it.
+WatchdogSec=60
 EnvironmentFile=/etc/default/sweeppp-node
 # The account the node runs as -- edit to the user that built Sweep++ (systemd
 # does not expand variables here). It must be able to open the radio: on
@@ -34,7 +43,10 @@ ExecStart=/bin/sh -c 'exec "$SWEEPPP_CLI" serve \
 KillSignal=SIGINT
 TimeoutStopSec=30
 # A radio unplugged and replugged, a USB hiccup, a crash: come back and carry
-# on with the kept run.
+# on with the kept run. The node's own radio watchdog (--watchdog, 20 s) first
+# reopens a radio that stops delivering samples; if that does not help it exits
+# with status 3, and this brings up a fresh process. A radio that is gone from
+# the bus makes each start fail until it is back, every RestartSec.
 Restart=always
 RestartSec=5
 

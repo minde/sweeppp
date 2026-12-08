@@ -3,6 +3,8 @@
 
 #include "MainWindow.hpp"
 
+#include <sweeppp/remote/RemoteDevice.hpp>
+
 #include "BarChrome.hpp"
 #include "ContributionOverlay.hpp"
 #include "FileDialog.hpp"
@@ -410,6 +412,23 @@ void MainWindow::draw() {
     }
 
     m_state.pumpFrames();
+
+    // A remote node sends the part of the span on screen at its own
+    // resolution, so zooming in shows real detail: tell it what that part is.
+    // The union of the panels, as one window -- the node sends one.
+    if (remote::RemoteDevice* node = m_state.remoteDevice(); node != nullptr) {
+        double lowHz = 0.0;
+        double highHz = 0.0;
+        for (const PanelView& panel : m_state.view().layout.panels) {
+            const FrequencySpan range = panelRange(panel);
+            if (!range.valid()) {
+                continue;
+            }
+            lowHz = highHz > lowHz ? std::min(lowHz, range.startHz) : range.startHz;
+            highHz = std::max(highHz, range.stopHz);
+        }
+        node->setView(lowHz, highHz);
+    }
 
     // Once a frame, for every panel: each pushes these unless it is paused.
     m_frameLines = m_state.takePendingWaterfallLines();

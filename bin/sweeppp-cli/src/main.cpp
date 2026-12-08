@@ -8,8 +8,10 @@
 #include <atomic>
 #include <cmath>
 #include <csignal>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <print>
 #include <sweeppp/backends/sdr/SyntheticDevice.hpp>
 #include <sweeppp/core/Clock.hpp>
@@ -40,6 +42,11 @@
 #include <sweeppp/sdr/ISdrDevice.hpp>
 #include <sweeppp/sweep/SweepEngine.hpp>
 #include <thread>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -1487,6 +1494,7 @@ int runServe(const Options& options) {
     serverOptions.recordBinsPerLine = options.recordBins;
     serverOptions.recordKeepBytes = options.recordKeepBytes;
     serverOptions.recordKeepSeconds = options.recordKeepSeconds;
+    serverOptions.watchdogSeconds = options.watchdogSeconds;
     if (!options.recordDir.empty()) {
         serverOptions.recordDirectory = options.recordDir;
     }
@@ -1513,7 +1521,392 @@ int runServe(const Options& options) {
                      options.port);
     }
     server.run(g_interrupted);
+    if (server.watchdogTripped()) {
+        // A distinct status, so the journal says why; systemd's Restart=
+        // brings up a fresh process, which reopens the radio from scratch.
+        std::println(stderr, "sweeppp-cli: {}", server.watchdogReason());
+        return 3;
+    }
     return 0;
+}
+
+// ---- doctor ------------------------------------------------------------------------
+
+/// One line of the doctor's report.
+class DoctorReport {
+public:
+    void pass(std::string_view what, std::string_view detail) { line("ok  ", what, detail); }
+    void warn(std::string_view what, std::string_view detail, std::string_view hint = {}) {
+        ++m_warnings;
+        line("WARN", what, detail);
+        this->hint(hint);
+    }
+    void fail(std::string_view what, std::string_view detail, std::string_view hint = {}) {
+        ++m_failures;
+        line("FAIL", what, detail);
+        this->hint(hint);
+    }
+    void info(std::string_view what, std::string_view detail) { line("    ", what, detail); }
+    void hint(std::string_view text) {
+        if (!text.empty()) {
+            std::println("        -> {}", text);
+        }
+    }
+    [[nodiscard]] int exitCode() const noexcept { return m_failures > 0 ? 1 : 0; }
+    void summary() const {
+        std::println("\n{} problem(s), {} warning(s).", m_failures, m_warnings);
+    }
+
+private:
+    static void line(std::string_view mark, std::string_view what, std::string_view detail) {
+        std::println("  [{}] {:<16} {}", mark, what, detail);
+    }
+    int m_failures = 0;
+    int m_warnings = 0;
+};
+
+/// A command's first line of output, or nothing if it is not there or fails.
+std::optional<std::string> commandOutput(const std::string& command) {
+#if !defined(_WIN32)
+    FILE* pipe = ::popen((command + " 2>/dev/null").c_str(), "r");
+    if (pipe == nullptr) {
+        return std::nullopt;
+    }
+    std::string out;
+    char buffer[512];
+    while (std::fgets(buffer, sizeof(buffer), pipe) != nullptr) {
+        out += buffer;
+    }
+    const int status = ::pclose(pipe);
+    if (status != 0) {
+        return std::nullopt;
+    }
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r' || out.back() == ' ')) {
+        out.pop_back();
+    }
+    return out;
+#else
+    (void)command;
+    return std::nullopt;
+#endif
+}
+
+std::string humanBytes(double bytes) {
+    const char* units[] = {"B", "KB", "MB", "GB", "TB"};
+    int unit = 0;
+    while (bytes >= 1024.0 && unit < 4) {
+        bytes /= 1024.0;
+        ++unit;
+    }
+    return std::format("{:.1f} {}", bytes, units[unit]);
+}
+
+/// Checks the machine as a field node, in the order things fail out there.
+int runDoctor(const Options& options) {
+    Log::setLevel(options.verbose ? LogLevel::Debug : LogLevel::Error);
+#if !defined(_WIN32)
+    // The report is the output. Plugins log through their own copy of the
+    // logger, which the level above does not reach, so without -v their chatter
+    // is sent away rather than interleaved with it.
+    if (!options.verbose) {
+        if (const int devNull = ::open("/dev/null", O_WRONLY); devNull >= 0) {
+            ::dup2(devNull, STDERR_FILENO);
+            ::close(devNull);
+        }
+    }
+#endif
+    registerBuiltinsAndPlugins();
+    DoctorReport report;
+
+    std::println("sweeppp-cli {} -- field node check\n", buildString());
+
+    // -- software ------------------------------------------------------------------
+    std::println("Software");
+    report.pass("protocol", std::format("remote protocol {}; laptop and node must run the same "
+                                        "build",
+                                        remote::kProtocolVersion));
+    if (remote::compressionAvailable()) {
+        report.pass("compression", "zlib available");
+    } else {
+        report.warn("compression", "built without zlib: frames go uncompressed (about 2x data)",
+                    "install zlib1g-dev and rebuild");
+    }
+    {
+        auto backend = FftBackendManager::instance().acquireOrDefault(options.fftBackend);
+        if (!backend) {
+            report.fail("FFT", backend.error().describe(), "install libfftw3-dev and rebuild");
+        } else if ((*backend)->name() != "fftw") {
+            report.warn("FFT", std::format("using {}; FFTW is faster", (*backend)->name()),
+                        "install libfftw3-dev and rebuild, for wide sweeps on a small CPU");
+        } else {
+            report.pass("FFT", "FFTW");
+        }
+    }
+
+    // -- the node, if one is already running here ----------------------------------
+    std::println("\nNode");
+    const std::uint16_t port = options.port;
+    bool nodeRunningHere = false;
+    if (auto probe = remote::Connection::connect("127.0.0.1", port, std::chrono::milliseconds(500));
+        probe) {
+        nodeRunningHere = true;
+        report.warn("node", std::format("a node is already serving on port {}; it holds the radio",
+                                        port),
+                    "the radio test needs it stopped: sudo systemctl stop sweeppp-node "
+                    "(start it again afterwards)");
+    } else {
+        report.pass("node", std::format("nothing serving on port {}; the radio is free", port));
+    }
+    if (auto active = commandOutput("systemctl is-active sweeppp-node")) {
+        report.info("service", std::format("sweeppp-node is {}", *active));
+    } else if (auto enabled = commandOutput("systemctl is-enabled sweeppp-node")) {
+        report.info("service", std::format("sweeppp-node is {} but not running", *enabled));
+    } else {
+        report.info("service", "sweeppp-node service not installed (see docs/remote.md 5.5)");
+    }
+
+    // -- the radio, for real -------------------------------------------------------
+    std::println("\nRadio");
+    std::string specifier = options.device;
+    if (!options.deviceGiven) {
+        // The one real radio plugged in, if there is exactly one.
+        std::vector<SdrDeviceInfo> found;
+        for (const SdrDeviceInfo& info : SdrDeviceManager::instance().enumerateAll()) {
+            if (info.driver != "synthetic" && info.driver != "iqfile" && info.driver != "remote") {
+                found.push_back(info);
+            }
+        }
+        if (found.empty()) {
+            report.fail("radio", "no radio found",
+                        "is it plugged in? `lsusb` should list it; for a HackRF also try "
+                        "`hackrf_info`");
+            specifier.clear();
+        } else {
+            specifier = found.front().driver + ":" + found.front().id;
+            if (found.size() > 1) {
+                report.info("radio", std::format("{} radios found; testing {} (pick one with "
+                                                 "--device)",
+                                                 found.size(), found.front().label));
+            }
+        }
+    }
+
+    if (!specifier.empty() && !nodeRunningHere) {
+        remote::ServerOptions serverOptions;
+        serverOptions.listenAddress = "127.0.0.1";
+        serverOptions.port = 0; // any free port: nothing connects to it
+        serverOptions.token = "doctor";
+        serverOptions.deviceSpecifier = specifier;
+        serverOptions.fftBackend = options.fftBackend;
+        serverOptions.autostart = true;
+        serverOptions.watchdogSeconds = 0.0;
+        if (options.startHz > 0.0 && options.stopHz > options.startHz) {
+            serverOptions.initialRun = runFromOptions(options);
+        }
+
+        remote::Server server(std::move(serverOptions));
+        if (auto opened = server.open(); !opened) {
+            const Error& error = opened.error();
+            std::string hint;
+            if (error.code() == ErrorCode::PermissionDenied ||
+                error.message().find("ermission") != std::string::npos ||
+                error.message().find("access") != std::string::npos) {
+                hint = "no permission to open it: sudo usermod -aG plugdev $USER, then log out "
+                       "and in (the libhackrf0 package installs the udev rule)";
+            } else if (error.code() == ErrorCode::NotFound ||
+                       error.message().find("not found") != std::string::npos ||
+                       error.message().find("No such") != std::string::npos) {
+                hint = "not found: check the cable, `lsusb`, and the --device name";
+            } else {
+                hint = "busy? another program (SDR++, hackrf_sweep, a node) may hold it";
+            }
+            report.fail("radio", error.describe(), hint);
+        } else {
+            std::atomic<bool> stop{false};
+            std::thread runner([&] { server.run(stop); });
+
+            // Long enough for two whole passes of a wide sweep, so coverage is
+            // measured on a complete one.
+            const auto started = std::chrono::steady_clock::now();
+            double seconds = std::max(options.durationSeconds, 8.0);
+            remote::NodeHealth health;
+            std::println("  testing {} for a few seconds...", specifier);
+            while (!g_interrupted.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                health = server.health();
+                if (health.predictedPassSeconds > 0.0) {
+                    seconds = std::min(std::max(seconds, health.predictedPassSeconds * 2.5), 90.0);
+                }
+                const double elapsed =
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - started)
+                        .count();
+                if (elapsed >= seconds) {
+                    break;
+                }
+            }
+            stop.store(true);
+            runner.join();
+
+            report.pass("radio", health.radio);
+            if (!health.usbLink.empty()) {
+                if (health.usbLink.find("Full") != std::string::npos ||
+                    health.usbLink.find("1.1") != std::string::npos) {
+                    report.fail("USB", health.usbLink,
+                                "the radio is on a slow USB port or a bad cable/hub; use a "
+                                "direct USB 2.0+ port and a short cable");
+                } else {
+                    report.pass("USB", health.usbLink);
+                }
+            }
+            if (!health.running || health.samplesDelivered == 0) {
+                report.fail("samples", health.error.empty() ? "no samples arrived" : health.error,
+                            "check `dmesg` for USB errors; try another port or cable");
+            } else {
+                report.pass("samples",
+                            std::format("{:.1f} MS/s measured at {:.1f} MS/s",
+                                        health.measuredSps / 1e6, health.sampleRate / 1e6));
+                const std::string lost =
+                    std::format("{:.2f}% of samples lost before reaching the host ({} overruns)",
+                                health.lostFraction * 100.0, health.overruns);
+                if (health.sweeping) {
+                    // A sweep only needs enough samples per step; blocks the
+                    // radio delivers while the host is busy retuning are lost
+                    // harmlessly. Coverage, below, is what says whether the
+                    // sweep is measured -- loss is only telling here.
+                    report.info("loss", lost + "; judged by coverage while sweeping");
+                } else if (health.lostFraction > 0.005) {
+                    report.warn("loss", lost,
+                                "USB or CPU cannot keep up: a lower sample rate, a direct USB "
+                                "port (no hub), fewer other USB devices, or a faster CPU");
+                } else {
+                    report.pass("loss", lost);
+                }
+                if (health.passes >= 1) {
+                    if (health.coverage < 0.95) {
+                        report.warn("coverage",
+                                    std::format("{:.0f}% of each pass measured",
+                                                health.coverage * 100.0),
+                                    "the CPU cannot process every step: raise --rbw, lower the "
+                                    "sample rate, or narrow the range");
+                    } else {
+                        report.pass("coverage", std::format("{:.0f}% of each pass measured; "
+                                                            "{:.1f} s per pass",
+                                                            health.coverage * 100.0,
+                                                            health.predictedPassSeconds));
+                    }
+                } else {
+                    report.warn("coverage", "no complete pass in the test time",
+                                "run longer with --duration, or narrow the range");
+                }
+                if (health.clippedFraction > 0.005F) {
+                    report.warn("overload",
+                                std::format("{:.1f}% of samples clipped; strongest {:.1f} dBFS at "
+                                            "{}",
+                                            static_cast<double>(health.clippedFraction) * 100.0, static_cast<double>(health.peakDbfs),
+                                            toml_util::formatFrequencyShort(health.peakHz)),
+                                "a strong signal is overloading the radio -- often the 4G router "
+                                "or Starlink next to it. Move the antenna away from them, turn the "
+                                "amp off, lower the gains");
+                } else {
+                    report.pass("overload",
+                                std::format("no clipping; strongest {:.1f} dBFS at {}",
+                                            static_cast<double>(health.peakDbfs), toml_util::formatFrequencyShort(health.peakHz)));
+                }
+            }
+        }
+    }
+
+    // -- the machine ---------------------------------------------------------------
+    std::println("\nMachine");
+    if (auto synced = commandOutput("timedatectl show -p NTPSynchronized --value")) {
+        if (*synced == "yes") {
+            report.pass("clock", "synchronised (NTP)");
+        } else {
+            report.warn("clock", "not synchronised",
+                        "recording timestamps and the `watch` age column will be off: "
+                        "sudo timedatectl set-ntp true");
+        }
+    } else {
+        report.info("clock", "could not ask timedatectl");
+    }
+
+    {
+        std::filesystem::path recordDir = options.recordDir;
+        if (recordDir.empty() && std::filesystem::exists("/var/lib/sweeppp/recordings")) {
+            recordDir = "/var/lib/sweeppp/recordings";
+        }
+        if (recordDir.empty()) {
+            report.info("disk", "no --record-dir given; skipped");
+        } else {
+            std::error_code ec;
+            const auto space = std::filesystem::space(recordDir, ec);
+            if (ec) {
+                report.fail("disk", std::format("{}: {}", recordDir.string(), ec.message()),
+                            "create it and give the node's user write access");
+            } else {
+                const std::filesystem::path probe = recordDir / ".sweeppp-doctor";
+                const bool writable = std::ofstream(probe).good();
+                std::filesystem::remove(probe, ec);
+                const std::string detail =
+                    std::format("{} free in {}", humanBytes(static_cast<double>(space.available)),
+                                recordDir.string());
+                if (!writable) {
+                    report.fail("disk", detail + " -- not writable",
+                                "sudo chown <node user> " + recordDir.string());
+                } else if (space.available < 10ULL * 1024 * 1024 * 1024) {
+                    report.warn("disk", detail,
+                                "little room for recordings; set --record-keep to a budget");
+                } else {
+                    report.pass("disk", detail);
+                }
+            }
+        }
+    }
+
+    {
+        // The hottest thermal zone: a mini PC and a radio in a box in the sun.
+        double hottest = 0.0;
+        std::error_code ec;
+        for (const auto& zone : std::filesystem::directory_iterator("/sys/class/thermal", ec)) {
+            if (!zone.path().filename().string().starts_with("thermal_zone")) {
+                continue;
+            }
+            std::ifstream in(zone.path() / "temp");
+            double milli = 0.0;
+            if (in >> milli) {
+                hottest = std::max(hottest, milli / 1000.0);
+            }
+        }
+        if (hottest <= 0.0) {
+            report.info("temperature", "no sensors readable");
+        } else if (hottest >= 85.0) {
+            report.warn("temperature", std::format("{:.0f} C", hottest),
+                        "too hot: shade, ventilation; heat causes USB dropouts and drift");
+        } else {
+            report.pass("temperature", std::format("{:.0f} C (hottest sensor)", hottest));
+        }
+    }
+
+    report.info("cpu", std::format("{} cores", std::thread::hardware_concurrency()));
+
+    // -- network -------------------------------------------------------------------
+    std::println("\nNetwork");
+    if (auto address = commandOutput("tailscale ip -4")) {
+        const std::string first = address->substr(0, address->find('\n'));
+        report.pass("tailscale", std::format("up, this node is {}", first));
+        report.hint(std::format("connect from the laptop with TOKEN@{}; on the laptop, "
+                                "`tailscale ping <this node>` says whether the path is direct",
+                                first));
+    } else if (commandOutput("command -v tailscale")) {
+        report.warn("tailscale", "installed but not connected", "sudo tailscale up");
+    } else {
+        report.warn("tailscale", "not installed",
+                    "4G/Starlink are behind CGNAT; a VPN is how the laptop reaches the node "
+                    "(docs/remote.md 5.2)");
+    }
+
+    report.summary();
+    return report.exitCode();
 }
 
 /// Prints one line per completed pass a node sends, with the link's own
@@ -1667,6 +2060,8 @@ int main(int argc, char** argv) {
         return runServe(*options);
     case Command::Watch:
         return runWatch(*options);
+    case Command::Doctor:
+        return runDoctor(*options);
     }
 
     return 0;

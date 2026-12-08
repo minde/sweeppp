@@ -544,8 +544,25 @@ void RemoteDevice::sendStreamPrefs() {
         control.insert_or_assign("max_bins", m_maxBins);
         control.insert_or_assign("compress", m_compress);
         control.insert_or_assign("partials", m_partials);
+        control.insert_or_assign("view_from", m_viewFromHz);
+        control.insert_or_assign("view_to", m_viewToHz);
+        m_viewSentFromHz = m_viewFromHz;
+        m_viewSentToHz = m_viewToHz;
     }
     (void)sendControl(control);
+}
+
+void RemoteDevice::setView(double fromHz, double toHz) {
+    if (!(toHz > fromHz)) {
+        fromHz = 0.0;
+        toHz = 0.0;
+    }
+    const std::lock_guard lock(m_mutex);
+    if (fromHz != m_viewFromHz || toHz != m_viewToHz) {
+        m_viewFromHz = fromHz;
+        m_viewToHz = toHz;
+        m_viewChangedNs = monotonicNs();
+    }
 }
 
 // ---- the link thread --------------------------------------------------------------
@@ -560,10 +577,21 @@ void RemoteDevice::handle(const Message& message) {
             const std::lock_guard lock(m_mutex);
             connection = m_connection;
         }
-        if (connection) {
+        auto decoded = decodeFrame(message);
+        if (!decoded) {
+            logWarn("remote", "{}", decoded.error().describe());
+            // Still acknowledged: the node counts frames, not good ones.
+            if (connection) {
+                (void)connection->send(Message{.type = MessageType::Ack, .payload = {}});
+            }
+            return;
+        }
+        // Detail frames ride along with the overview after them and are not
+        // counted by the node's window.
+        if (connection && !decoded->detail) {
             (void)connection->send(Message{.type = MessageType::Ack, .payload = {}});
         }
-        handleFrame(message);
+        handleFrame(*decoded);
         return;
     }
     case MessageType::Ping: {
@@ -642,34 +670,57 @@ void RemoteDevice::handle(const Message& message) {
     }
 }
 
-void RemoteDevice::handleFrame(const Message& message) {
-    auto decoded = decodeFrame(message);
-    if (!decoded) {
-        logWarn("remote", "{}", decoded.error().describe());
+bool RemoteDevice::Grid::apply(const QuantisedFrame& frame) {
+    if (frame.keyframe) {
+        levels = frame.levels;
+        startHz = frame.startHz;
+        binWidthHz = frame.binWidthHz;
+        origin = frame.originDb;
+        generation = frame.configGeneration;
+        valid = levels.size() == frame.gridBins;
+        return valid;
+    }
+    // A patch only means something against the grid it was cut from; one that
+    // does not fit waits for the next keyframe, which the node sends every few
+    // seconds anyway.
+    if (!valid || levels.size() != frame.gridBins || generation != frame.configGeneration ||
+        startHz != frame.startHz || binWidthHz != frame.binWidthHz) {
+        return false;
+    }
+    std::copy(frame.levels.begin(), frame.levels.end(),
+              levels.begin() + static_cast<std::ptrdiff_t>(frame.patchOffset));
+    return true;
+}
+
+std::vector<float> RemoteDevice::Grid::dequantised() const {
+    std::vector<float> out(levels.size());
+    for (std::size_t i = 0; i < levels.size(); ++i) {
+        out[i] = static_cast<float>(sweeps::dequantiseDb(levels[i], static_cast<double>(origin)));
+    }
+    return out;
+}
+
+namespace {
+
+/// The most bins a published frame gets. The grid published is the node's own
+/// resolution up to this, whether or not a zoom detail is being received, so
+/// it stays the same size while the operator zooms in and out -- the waterfall
+/// and the traces never see the grid change under them. A local HackRF sweep
+/// of 70 MHz-6 GHz at 200 kHz is about 45k bins; this leaves room for finer.
+constexpr double kPublishedBinsCap = 131072.0;
+
+} // namespace
+
+void RemoteDevice::handleFrame(const QuantisedFrame& frame) {
+    if (frame.detail) {
+        // Kept until the overview cut from the same spectrum arrives -- it is
+        // sent right after -- which is what gets drawn.
+        if (!m_detail.apply(frame)) {
+            m_detail.valid = false;
+        }
         return;
     }
-    const QuantisedFrame& frame = *decoded;
-
-    if (frame.keyframe) {
-        m_grid = frame.levels;
-        m_gridStartHz = frame.startHz;
-        m_gridBinWidthHz = frame.binWidthHz;
-        m_gridOrigin = frame.originDb;
-        m_gridGeneration = frame.configGeneration;
-        m_gridValid = m_grid.size() == frame.gridBins;
-    } else {
-        // A patch only means something against the grid it was cut from; one
-        // that does not fit waits for the next keyframe, which the node sends
-        // every few seconds anyway.
-        if (!m_gridValid || m_grid.size() != frame.gridBins ||
-            m_gridGeneration != frame.configGeneration || m_gridStartHz != frame.startHz ||
-            m_gridBinWidthHz != frame.binWidthHz) {
-            return;
-        }
-        std::copy(frame.levels.begin(), frame.levels.end(),
-                  m_grid.begin() + static_cast<std::ptrdiff_t>(frame.patchOffset));
-    }
-    if (!m_gridValid || !m_active.load()) {
+    if (!m_overview.apply(frame) || !m_active.load()) {
         return;
     }
 
@@ -682,21 +733,42 @@ void RemoteDevice::handleFrame(const Message& message) {
     spectrum->sweepPass = frame.sweepPass;
     spectrum->sweepStep = frame.sweepStep;
     spectrum->passComplete = frame.passComplete;
-    spectrum->startHz = m_gridStartHz;
-    spectrum->binWidthHz = m_gridBinWidthHz;
     spectrum->averageCount = frame.averageCount;
     spectrum->clippedFraction = frame.clippedFraction;
-    spectrum->binsDbfs.resize(m_grid.size());
-    for (std::size_t i = 0; i < m_grid.size(); ++i) {
-        spectrum->binsDbfs[i] = static_cast<float>(
-            sweeps::dequantiseDb(m_grid[i], static_cast<double>(m_gridOrigin)));
+
+    const std::vector<float> overview = m_overview.dequantised();
+    const double spanHz = m_overview.binWidthHz * static_cast<double>(overview.size());
+    const double publishedBinWidthHz =
+        frame.sourceBinWidthHz > 0.0
+            ? std::max(frame.sourceBinWidthHz, spanHz / kPublishedBinsCap)
+            : m_overview.binWidthHz;
+
+    if (publishedBinWidthHz >= m_overview.binWidthHz * 0.999) {
+        // The overview already carries all the node has: nothing to lay over.
+        spectrum->startHz = m_overview.startHz;
+        spectrum->binWidthHz = m_overview.binWidthHz;
+        spectrum->binsDbfs = overview;
+    } else {
+        const auto bins = static_cast<std::size_t>(std::llround(spanHz / publishedBinWidthHz));
+        const double binWidthHz = spanHz / static_cast<double>(bins);
+        spectrum->startHz = m_overview.startHz;
+        spectrum->binWidthHz = binWidthHz;
+        spectrum->binsDbfs.assign(bins, kUnmeasuredDbfs);
+        resamplePeak(m_overview.startHz, m_overview.binWidthHz, overview.data(), overview.size(),
+                     spectrum->startHz, binWidthHz, spectrum->binsDbfs.data(), bins, false);
+        if (frame.hasDetail && m_detail.valid && m_detail.generation == m_overview.generation) {
+            const std::vector<float> detail = m_detail.dequantised();
+            resamplePeak(m_detail.startHz, m_detail.binWidthHz, detail.data(), detail.size(),
+                         spectrum->startHz, binWidthHz, spectrum->binsDbfs.data(), bins, true);
+        }
     }
-    if (const auto config = m_configs.find(m_gridGeneration); config != m_configs.end()) {
+
+    if (const auto config = m_configs.find(m_overview.generation); config != m_configs.end()) {
         spectrum->config = config->second;
     }
-    // The grid the client sees, not the node's: the reduction widened the
-    // bins, and a recording made here must describe what it holds.
-    spectrum->config.spanHz = m_gridBinWidthHz * static_cast<double>(m_grid.size());
+    // The grid the client publishes, not the node's: a recording made here
+    // must describe what it holds.
+    spectrum->config.spanHz = spanHz;
 
     m_framesReceived.fetch_add(1, std::memory_order_relaxed);
 
@@ -743,7 +815,8 @@ void RemoteDevice::linkLoop(std::stop_token stop) {
                 m_linkState = "connected";
             }
             m_connected.store(true);
-            m_gridValid = false;
+            m_overview.valid = false;
+            m_detail.valid = false;
             lastHeardNs = monotonicNs();
             rateWindowNs = lastHeardNs;
             rateWindowBytes = 0;
@@ -788,6 +861,18 @@ void RemoteDevice::linkLoop(std::stop_token stop) {
             }
             (void)connection->send(Message{.type = MessageType::Ping, .payload = {}});
             lastPingNs = now;
+        }
+
+        // A zoom or pan is a stream of small moves; the node hears about the
+        // window once it has held still for a moment, not at every step.
+        bool viewDue = false;
+        {
+            const std::lock_guard lock(m_mutex);
+            viewDue = (m_viewFromHz != m_viewSentFromHz || m_viewToHz != m_viewSentToHz) &&
+                      now - m_viewChangedNs >= 300'000'000ULL;
+        }
+        if (viewDue) {
+            sendStreamPrefs();
         }
 
         bool lost = false;
