@@ -74,6 +74,9 @@ Result<Command> commandFromString(std::string_view name) {
     if (name == "watch") {
         return Command::Watch;
     }
+    if (name == "doctor") {
+        return Command::Doctor;
+    }
     if (name == "replay") {
         return Command::Replay;
     }
@@ -372,6 +375,12 @@ Result<Options> parseArguments(int argc, char** argv) {
                 return std::unexpected(value.error());
             }
             options.recordKeepSeconds = *value;
+        } else if (argument == "--watchdog") {
+            auto value = durationValue();
+            if (!value) {
+                return std::unexpected(value.error());
+            }
+            options.watchdogSeconds = *value;
         } else if (argument == "--record-bins") {
             auto value = intValue();
             if (!value) {
@@ -438,6 +447,10 @@ COMMANDS
   serve      Run the radio here and serve the spectrum to a remote Sweep++.
   watch      Connect to a serving node and print each pass it sends:
              sweeppp-cli watch [token@]host[:port] [--duration 30]
+  doctor     Check this machine as a field node: radio, USB, CPU, overload,
+             clock, disk, temperature, VPN. Stop the node service first.
+             sweeppp-cli doctor --device hackrf [--start 70M --stop 6G]
+                                [--record-dir DIR] [--duration 20s]
   replay     Play back a .sweeps file.
   info       Describe devices and FFT backends, or a .sweeps file.
   extract    Cut a time+frequency range out of a .sweeps file.
@@ -497,6 +510,9 @@ SERVE
   --state-file <file>      where the last run is kept (default: config folder)
   --no-state               keep no run between restarts
   --autostart              start sweeping at launch, without waiting for a client
+  --watchdog <time>        reopen the radio after this long without samples
+                           (default: 20s; 0 = off). If that keeps failing the
+                           node exits with status 3, for systemd to restart it
   With --start/--stop (and the ANALYSIS options) the node starts on that range;
   otherwise it resumes its kept run, or sweeps the radio's whole range.
 

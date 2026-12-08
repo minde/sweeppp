@@ -225,7 +225,7 @@ sudo apt install git build-essential g++-14 cmake ninja-build pkg-config \
 #   add librtlsdr-dev for an RTL-SDR, libbladerf-dev for a bladeRF
 
 sudo mkdir -p /opt/sweeppp && sudo chown "$USER" /opt/sweeppp
-git clone -b feat/remote https://github.com/minde/sweeppp.git /opt/sweeppp
+git clone https://github.com/minde/sweeppp.git /opt/sweeppp
 cd /opt/sweeppp
 
 CC=gcc-14 CXX=g++-14 cmake --preset headless \
@@ -259,6 +259,38 @@ sudo usermod -aG plugdev "$USER"     # then log out and in, or reboot
 Check with `sweeppp-cli info --device hackrf`. If it says it cannot open the
 device, the permissions are wrong. Also run `hackrf_info` and confirm the
 firmware is current.
+
+### 5.4a Check the whole machine: `sweeppp-cli doctor`
+
+Before you leave the site, and whenever something looks wrong, run:
+
+```sh
+sudo systemctl stop sweeppp-node        # doctor needs the radio to itself
+/opt/sweeppp/build/headless/dist/sweeppp-cli doctor --start 70M --stop 6G --rbw 200k \
+    --record-dir /var/lib/sweeppp/recordings
+sudo systemctl start sweeppp-node
+```
+
+It runs a real node on the radio for a few seconds (two whole passes of the
+range you give it) and checks, in the order things fail in the field:
+
+| Check | Looks at | A warning means |
+|---|---|---|
+| protocol, compression, FFT | the build | laptop and node must be the same build; without zlib or FFTW, more data or more CPU |
+| node, service | port 7332, systemd | a node already holds the radio (stop it for the test); whether the service is installed and running |
+| radio | opening it | not plugged in, no permission (with the fix), or busy in another program |
+| USB | the link speed the radio reports | a slow port, a bad cable or a hub |
+| samples, loss | samples actually arriving | USB or CPU not keeping up (for a fixed tune; a sweep is judged by coverage) |
+| coverage | how much of each pass was measured | the CPU cannot process every step: raise RBW, narrow the range |
+| overload | clipping and the strongest signal | something strong nearby, usually your own 4G router or Starlink: move the antenna, amp off, lower gains |
+| clock | NTP sync | recording timestamps and `watch` age will be wrong |
+| disk | free space, writable | little room: set `--record-keep` |
+| temperature | the hottest sensor | too hot: heat brings USB dropouts and drift |
+| tailscale | `tailscale ip` | not installed or not connected; shows the address to connect to |
+
+It exits 0 if nothing failed, so it also works in a script. Use
+`--device hackrf:<serial>` to pick a radio when several are plugged in; `-v`
+shows the plugins' log lines too.
 
 ### 5.5 Run the node as a service
 
@@ -354,9 +386,26 @@ control what the node sends you:
 | Setting | Default | What it does |
 |---|---|---|
 | Update rate | 5 Hz | The most frames per second the node sends. Completed passes always take priority, so the waterfall keeps every line it can. |
-| Resolution | 4096 bins | The most bins per frame. Wider grids are reduced by peak. |
+| Resolution | 4096 bins | The most bins per frame, for the overview and for the zoom detail each. Wider grids are reduced by peak. |
 | Compress | on | zlib-compress each frame. Greyed out if either end was built without zlib. |
 | Show sweep progress | on | Send the sweep as it draws in. **Off** sends only completed passes, which uses the least bandwidth on a slow, wide sweep. |
+
+**Zooming in shows real detail.** The node sends the whole span reduced to
+the link resolution, plus, while you are zoomed in, the part on screen at up to
+the node's own resolution. The desktop lays the two together:
+
+- A 70 MHz – 6 GHz sweep at 200 kHz RBW has about 45,000 bins on the node. At
+  4096 bins, the overview is one bin per 1.5 MHz. Zoom into 2.4 – 2.5 GHz and
+  that window comes at the node's 133 kHz bins, while the rest stays at
+  overview resolution.
+- The window follows the union of all panels, and is sent once the view holds
+  still for 0.3 s, so a pan or a zoom does not flood the link.
+- It costs one more frame per update, up to the resolution setting in size,
+  and only while zoomed in.
+- The grid the desktop publishes stays the same size whether you are zoomed
+  or not (the node's resolution, at most 131,072 bins), so the waterfall does
+  not reset when you zoom. Older waterfall lines keep the resolution they
+  arrived with.
 
 **Device panel → health readings.** These show the link and the node's state:
 
@@ -442,7 +491,10 @@ oldest first, and never the one being written.
 | Desktop app closed or crashed | The node notices and keeps going. |
 | A second desktop connects with the right token | It **takes over**, and the first is disconnected. The usual reason for a "second" connection on a flaky link is the first one being half-dead, so refusing it would lock you out. |
 | A send blocks on a dead link | Sends time out after 20 s, and the connection is dropped and re-established. |
-| Radio unplugged, node crashed | With the systemd unit: restarted after 5 s, resuming the kept run. |
+| Radio stops delivering samples (USB hiccup, wedged firmware) | The node's **radio watchdog** notices after 20 s (`--watchdog`), tells the desktop, then closes, reopens and restarts the radio. It tries up to 3 times within 10 minutes. After that it exits with status 3, and systemd starts a fresh process. |
+| Radio unplugged | Reopening fails, so the node exits (status 3). systemd retries every 5 s, never giving up. Each try fails until the radio is back, then the node resumes the kept run. |
+| Node hangs (stuck inside a driver call) | The node sends systemd a heartbeat from its main loop. If the heartbeat stops for 60 s, systemd kills it and starts it again. |
+| Node crashed | With the systemd unit: restarted after 5 s, resuming the kept run. |
 
 ## 9. Security
 
@@ -475,6 +527,7 @@ sweeppp-cli serve [options]
 | `--token <secret>` | none | Required from clients. Mandatory unless listening on loopback. |
 | `--allow-no-token` | | Listen beyond loopback without a token anyway. |
 | `--autostart` | off | Start sweeping at launch instead of waiting for a client. |
+| `--watchdog <time>` | `20s` | Reopen the radio after this long without samples; `0` turns it off. If reopening keeps failing, exit with status 3. |
 | `--start`, `--stop`, `--rbw`, `--sample-rate`, `--average`, `--window`, `--fft-size`, `-p key=value`, `--no-dc-removal`, `--flatten`, `--spur-mask` | | The run to start with (same meaning as for `sweep`). With `--start`/`--stop` this overrides the kept run. |
 | `--fft-backend <name>` | best available | `fftw`, `pocketfft`, ... |
 | `--record-dir <dir>` | none | Record every run there as `.sweeps` files. |
@@ -511,6 +564,16 @@ does), and the link rate. It
 leaves the node exactly as it found it. Use it to check a link, or the node
 itself, without the desktop.
 
+### `sweeppp-cli doctor`
+
+```
+sweeppp-cli doctor [--device <spec>] [--start <f> --stop <f> --rbw <f>] [--record-dir <dir>] [--duration <time>] [--port <n>]
+```
+
+Checks the machine as a field node; see [5.4a](#54a-check-the-whole-machine-sweeppp-cli-doctor).
+Without `--device` it tests the one radio it finds. Exits 1 if any check
+failed.
+
 ### Desktop
 
 The node appears as a radio with driver `remote` and id `tcp:[token@]host[:port]`,
@@ -519,7 +582,7 @@ while connected to a node reopens that node.
 
 ## 11. Protocol specification
 
-Plain TCP, little-endian, protocol version **1**. Every message is:
+Plain TCP, little-endian, protocol version **2**. Every message is:
 
 ```
 u32  payloadBytes      at most 64 MiB
@@ -545,7 +608,7 @@ binary.
 | Telemetry | 8 | S → C | about 1 Hz: `running`, `measured_sps`, `drop_fraction`, `processed_fraction`, `passes`, `sweep_rate`, `coverage`, `predicted_pass_seconds`, `recording`, `recorded_bytes`, `health` |
 | Ping / Pong | 9 / 10 | both | empty; each side pings every 5 s |
 | Notice | 11 | S → C | `level` (`error`/`warning`/`info`), `message` |
-| Ack | 12 | C → S | empty; one per Frame received (flow control, below) |
+| Ack | 12 | C → S | empty; one per overview Frame received (flow control, below) |
 
 **Handshake.** The client sends Hello. The server answers Reject, or Welcome
 followed by State. Anything else within 10 s closes the connection.
@@ -559,7 +622,7 @@ followed by State. Anything else within 10 s closes the connection.
 | `detach` | | Stop streaming to this client; the node keeps running. |
 | `stop` | | Stop the node's run. |
 | `set` | `key`, `value` | Set one radio setting. A setting that needs a stopped stream cycles the run. `sample_rate` on a sweep updates the plan. |
-| `stream` | `max_fps`, `max_bins`, `compress`, `partials`, `view_from`, `view_to` | This client's frame preferences. `view_from`/`view_to` crop to a frequency window (reserved for a future zoom-following view). |
+| `stream` | `max_fps`, `max_bins`, `compress`, `partials`, `view_from`, `view_to` | This client's frame preferences. `view_from`/`view_to` is the window on screen; zero width means none. |
 
 **Frame payload:**
 
@@ -569,9 +632,10 @@ u64  sequence           the node's frame sequence
 u64  wallTimeNs         when it was measured (Unix epoch)
 u64  sweepPass
 u32  sweepStep
-u8   flags              bit 0 passComplete, bit 1 keyframe
+u8   flags              bit 0 passComplete, bit 1 keyframe, bit 2 detail, bit 3 hasDetail
 f64  startHz            first bin of the (reduced) grid
 f64  binWidthHz         bin spacing of the (reduced) grid
+f64  sourceBinWidthHz   bin spacing on the node before reduction
 u32  averageCount
 f32  clippedFraction
 f32  originDb           level of byte value 0 + 0.5 dB steps
@@ -600,6 +664,17 @@ u8[dataBytes]           levels
   second it sends an unsent completed pass first, otherwise the newest frame.
   Partial frames go out only if `partials` is on (fixed tune frames always
   count). If nothing changed since the last frame, nothing is sent.
+- **Zoom detail.** When the client has a view narrower than 90 % of the span,
+  and cutting it from the node's spectrum gives finer bins than the overview,
+  the node sends a **detail** frame (flag bit 2) just before each overview
+  frame. Both are cut from the same spectrum. The detail frame carries the
+  window at up to `max_bins`, with its own grid and its own keyframe/patch
+  shadow. It is not acknowledged and not counted in the window. The overview
+  that follows has **hasDetail** (bit 3) set. The client then publishes a grid
+  at `sourceBinWidthHz` (capped at 131,072 bins over the span): the overview
+  is upsampled by repetition, and the detail is laid over the bins it fully
+  covers. Each published bin is the peak of the received bins it overlaps.
+  Without hasDetail the client drops the detail and shows the overview alone.
 - **Flow control.** The client sends an Ack for every Frame as soon as it
   arrives. The node keeps at most `kFramesInFlight` = 3 frames
   unacknowledged. While the window is full it sends nothing, and when an Ack
@@ -611,7 +686,7 @@ u8[dataBytes]           levels
 
 ## 12. What was changed in the code, and why
 
-The work is on branch **`feat/remote`** of
+The work is on the **`main`** branch (merged from `feat/remote` and `feat/remote-field`) of
 [github.com/minde/sweeppp](https://github.com/minde/sweeppp), a fork of
 [aurimasniekis/sweeppp](https://github.com/aurimasniekis/sweeppp) based on
 upstream `main` after v0.2.0. Upstream had already planned for this:
@@ -646,6 +721,17 @@ This fork fills in those gaps, following the code's existing patterns.
 | `bin/sweeppp/src/AppState.hpp`, `AppState.cpp` | **`initialise()`** registers the `remote` driver. **`remoteDevice()`** says whether the open device is a node. **`start()`** for a node configures the local engine (for the Analysis panel only, never started), then sends the run, or **attaches** if the node already runs the same one, and starts the local session copy. **`stop()`** sends Stop only if this client is active. **`releaseRemote()`** (detach without stopping) runs on close, device switch, adoption and quit. **`running()`** reflects the node. **`adoptDevice()`** points the node's frames at the display bus and shows the node's current run if it is already running. **`pollDeviceStartup()`** does not push saved settings onto a node that is already running. **`applyPipelineConfig()`** and **`setCorrectionSettings()`** re-send the run instead of touching the idle local pipeline. **`startLearning()`** refuses with directions to `sweeppp-cli calibrate`. **`pumpFrames()`** turns node notices into toasts. | The GUI's acquisition was built around a local pipeline. These are the points where a node must be driven differently. Everything after the display bus (traces, waterfall, markers, plugins, recording) is untouched. |
 | `bin/sweeppp/src/MainWindowPanels.cpp` | A "Sweep++ node" row in the network-device kinds (driver `remote`, scheme `tcp:`). | This is the row upstream left a placeholder comment for. The connect dialog, the saved-devices list and reopening all come from the existing PlutoSDR network-device code. |
 | `tests/CMakeLists.txt` | Adds `test_remote.cpp`. | |
+
+### Field hardening (from branch `feat/remote-field`)
+
+| Area | Change | Why |
+|---|---|---|
+| Radio watchdog (`RemoteServer`) | Watches the raw count of samples delivered. A running node that gets none for `--watchdog` seconds closes, reopens and restarts the radio (`recoverRadio()`), and tells clients. After 3 tries within 10 minutes, or a reopen that fails, `run()` returns with `watchdogTripped()` and the CLI exits with status 3. | A stalled radio does not crash anything: the sweep engine keeps publishing passes with every step unmeasured. So frames are no sign of life; samples are. A clean exit lets systemd start a fresh process, which also clears libusb state. |
+| systemd integration | `READY=1` once listening and `WATCHDOG=1` from the main loop, sent as a datagram to `$NOTIFY_SOCKET` (no libsystemd dependency). Unit: `Type=notify`, `WatchdogSec=60`, `StartLimitIntervalSec=0`. | A node hung inside a driver call cannot help itself; systemd can kill it. An unattended node must never stop retrying. |
+| `sweeppp-cli doctor` (`main.cpp`) | Runs a real `Server` on the radio for a few seconds and reads `Server::health()` (new). It also checks the clock, disk, temperature, Tailscale and the service. | One command that answers "is this box ready for the field?", testing the same code the node runs. |
+| Settings from another radio | New `applyDeviceParameters()` (in `Profile`): saved radio settings the open radio does not declare are skipped quietly (logged at debug), not sent and warned about. The app's profile loading and the node's run, recovery and kept run all use it, and the node also drops such settings from its kept run. | Switching a node from the synthetic test radio to a HackRF used to bring along `emitters`, `noise_floor` and the like, with a warning each on every start. |
+| Range fields stop at the radio's limits | The sweep editor clamps an edited range (typed, centre/span, or a preset) to the open radio's tuning range, with one info toast. A range wholly outside is dropped when there are others. | "1 MHz to 6.1 GHz" used to be accepted while typing and refused only at Start, with an error. |
+| Zoom detail (protocol 2) | The client sends its visible window. The node adds a detail frame per update, at up to native resolution. The client composes a constant-size grid at the node's bin width. `resamplePeak()` is shared by both. | Zooming in used to show the overview's widened bins. A constant grid keeps the waterfall from resetting on every zoom. |
 
 ### Design decisions, briefly
 
@@ -696,6 +782,23 @@ This fork fills in those gaps, following the code's existing patterns.
   saved `remote` device. It connected, and closing the app left the node
   sweeping and recording, as intended. The node's recording closed cleanly
   (`sweeps info` reads it).
+- **Zoom detail:** in the end-to-end test, with the link limited to 128 bins,
+  setting a 4 MHz view raised the distinct neighbouring bins in that window
+  from 34 to 115. The published grid size stayed the same.
+- **Radio watchdog:** tested with the IQ-file radio set not to loop, which
+  goes silent when its file ends, the way a stalled radio does:
+  - The node noticed after the 4 s test timeout and reopened the radio three
+    times. At the fourth stall it exited with status 3.
+  - With the file deleted, so reopening fails, it exited with status 3 at
+    once.
+  - A connected `watch` client showed the node's warnings, and reconnected.
+- **systemd:** run as a transient `Type=notify` service with
+  `WatchdogSec=6`, the node became active only after `READY=1`. It was not
+  killed while its heartbeats kept coming, and it stopped cleanly with status
+  0.
+- **`doctor`** against the HackRF Pro: radio, USB 2.0 high speed, 18.7 MS/s,
+  100 % coverage, no clipping, clock, disk, temperature. It also correctly
+  flagged a wrong `--device` and the missing Tailscale.
 - **Recording retention:** `--record-keep` and `--record-keep-age` deleted
   exactly the oldest node files to get under the limit, and left the current
   file and unrelated files alone.
@@ -709,9 +812,9 @@ This fork fills in those gaps, following the code's existing patterns.
 - **The link is not encrypted.** Use a VPN. Native TLS would be the next step.
 - **POSIX only.** The node and the desktop client work on Linux (and should on
   macOS). The Windows desktop has no socket code yet; connecting reports that.
-- **Zooming in shows link resolution.** The desktop sees the reduced grid. The
-  protocol already supports a cropped window (`view_from`/`view_to`), so a
-  later change could send the visible range at full resolution as you zoom.
+- **One zoom window.** Several panels zoomed into different places share
+  one window: the span from the lowest to the highest. Two narrow views far
+  apart therefore get little extra detail.
 - **No audio or demodulation.** For listening to a signal the node found, run
   [OpenWebRX+](https://github.com/luarvique/openwebrx) on the node alongside it
   (stop `sweeppp-node` while OpenWebRX holds the HackRF, since only one program

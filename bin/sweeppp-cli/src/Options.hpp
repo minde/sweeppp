@@ -18,6 +18,7 @@ enum class Command {
     Record,    ///< Headless capture to .sweeps.
     Serve,     ///< Remote server: engine plus protocol endpoint.
     Watch,     ///< Remote client: connect to a node and print what arrives.
+    Doctor,    ///< Field check of a node machine: radio, USB, CPU, clock, disk, VPN.
     Replay,    ///< Play back a .sweeps file.
     Info,      ///< Describe devices, backends, or a .sweeps file.
     Extract,   ///< Cut a time+frequency range out of a .sweeps file.
@@ -100,6 +101,8 @@ struct Options {
     /// Delete the oldest recordings beyond this total size / age (0 = keep all).
     std::uint64_t recordKeepBytes = 0;
     double recordKeepSeconds = 0.0;
+    /// Radio watchdog: seconds without samples before the radio is reopened.
+    double watchdogSeconds = 20.0;
     /// Where the node keeps its last run. Empty means the config folder's
     /// remote-server.toml; `--no-state` keeps none.
     std::string stateFile;

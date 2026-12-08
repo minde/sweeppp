@@ -2042,6 +2042,39 @@ void MainWindow::drawRangeSection() {
     changed |= drawPresetList(plan);
 
     if (changed) {
+        // Kept inside what the radio tunes, as it is typed: a stop past the
+        // top used to be accepted here and refused only at Start, with an
+        // error naming two ranges. Clamped instead, and said once, quietly.
+        // The radio's own range only: with none open, viewLimits falls back to
+        // the data on screen, which is no limit on what may be planned.
+        const ISdrDevice* radio = m_state.device();
+        const ViewLimits limits =
+            radio != nullptr
+                ? ViewLimits{std::max(0.0, radio->info().minFrequencyHz), radio->info().maxFrequencyHz}
+                : ViewLimits{};
+        if (limits.bounded()) {
+            bool clamped = false;
+            for (SweepSegment& segment : plan.segments) {
+                const double start = std::clamp(segment.startHz, limits.lowHz, limits.highHz);
+                const double stop = std::clamp(segment.stopHz, limits.lowHz, limits.highHz);
+                clamped |= start != segment.startHz || stop != segment.stopHz;
+                segment.startHz = start;
+                segment.stopHz = stop;
+            }
+            // A range wholly outside the radio is gone, not squashed to nothing
+            // at the edge -- unless it is the only one, which stays to be fixed.
+            if (plan.segments.size() > 1) {
+                std::erase_if(plan.segments, [](const SweepSegment& segment) {
+                    return segment.stopHz <= segment.startHz;
+                });
+            }
+            if (clamped) {
+                toast(ToastSeverity::Info,
+                      std::format("Kept within what the radio tunes: {} to {}",
+                                  toml_util::formatFrequencyShort(limits.lowHz),
+                                  toml_util::formatFrequencyShort(limits.highHz)));
+            }
+        }
         if (auto applied = m_state.applySweepPlan(plan); !applied) {
             toast(ToastSeverity::Error, applied.error().describe());
         }

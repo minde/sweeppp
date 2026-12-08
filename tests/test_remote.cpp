@@ -137,6 +137,61 @@ TEST_CASE("remote: a profile round-trips through a table") {
 
 namespace {
 
+TEST_CASE("remote: resampling keeps peaks both ways and overlays only what it covers") {
+    // Down: 8 bins onto 4, each the higher of its pair.
+    const std::vector<float> fine{-90, -80, -95, -94, -60, -99, -91, -92};
+    std::vector<float> coarse(4, 0.0F);
+    resamplePeak(0.0, 1.0, fine.data(), fine.size(), 0.0, 2.0, coarse.data(), coarse.size(), false);
+    CHECK(coarse == std::vector<float>{-80, -94, -60, -91});
+
+    // Up: 4 bins onto 8, each repeated.
+    std::vector<float> up(8, 0.0F);
+    resamplePeak(0.0, 2.0, coarse.data(), coarse.size(), 0.0, 1.0, up.data(), up.size(), false);
+    CHECK(up == std::vector<float>{-80, -80, -94, -94, -60, -60, -91, -91});
+
+    // Overlay: a 2-bin detail over bins 2..3 of 8 replaces just those.
+    const std::vector<float> detail{-10, -20};
+    resamplePeak(2.0, 1.0, detail.data(), detail.size(), 0.0, 1.0, up.data(), up.size(), true);
+    CHECK(up == std::vector<float>{-80, -80, -10, -20, -60, -60, -91, -91});
+}
+
+TEST_CASE("remote: detail flags and the source bin width cross the wire") {
+    QuantisedFrame frame;
+    frame.startHz = 1e9;
+    frame.binWidthHz = 50e3;
+    frame.sourceBinWidthHz = 12.5e3;
+    frame.gridBins = 3;
+    frame.levels = {10, 20, 30};
+    frame.detail = true;
+    auto decoded = decodeFrame(encodeFrame(frame, false));
+    REQUIRE(decoded);
+    CHECK(decoded->detail);
+    CHECK_FALSE(decoded->hasDetail);
+    CHECK(decoded->sourceBinWidthHz == doctest::Approx(12.5e3));
+
+    frame.detail = false;
+    frame.hasDetail = true;
+    decoded = decodeFrame(encodeFrame(frame, false));
+    REQUIRE(decoded);
+    CHECK_FALSE(decoded->detail);
+    CHECK(decoded->hasDetail);
+}
+
+TEST_CASE("remote: saved settings of another radio are skipped, not forced on this one") {
+    registerBuiltinSdrDevices();
+    auto device = SdrDeviceManager::instance().openSpecifier("synthetic");
+    REQUIRE(device);
+    // `lna_gain` is a HackRF setting; the synthetic radio has `noise_floor`.
+    const std::vector<std::pair<std::string, SdrValue>> saved{
+        {"lna_gain", SdrValue{24.0}},
+        {"noise_floor", SdrValue{-90.0}},
+    };
+    CHECK(applyDeviceParameters(**device, saved, "test") == 1);
+    const auto floor = (*device)->getParameter("noise_floor");
+    REQUIRE(floor);
+    CHECK(asDouble(*floor) == doctest::Approx(-90.0));
+}
+
 /// Collects frames from a bus for the end-to-end tests.
 class Collector final : public IFrameConsumer {
 public:
@@ -256,12 +311,40 @@ TEST_CASE("remote: a node streams its sweep to a client, end to end") {
         REQUIRE(pass != nullptr);
         CHECK(pass->startHz == doctest::Approx(88e6).epsilon(0.02));
         CHECK(pass->stopHz() == doctest::Approx(108e6).epsilon(0.02));
-        CHECK(pass->binCount() <= 4096);
+        CHECK(pass->binCount() <= 131072);
         const auto measuredBins = std::ranges::count_if(pass->binsDbfs, measured);
         // The suite's reference DFT is too slow to cover every step of a fast
         // synthetic sweep, so coverage here is partial by design; what is
         // checked is that measured levels made it across the link.
         CHECK(measuredBins > 0);
+
+        // Zooming in: with the link limited to fewer bins than the node has,
+        // the overview is coarser than the spectrum; a view brings the node's
+        // own bins for that window. The published grid stays the same size.
+        (*device)->setParameter("link_max_bins", SdrValue{std::int64_t{128}}).value();
+        std::this_thread::sleep_for(1s);
+        const SpectrumFramePtr coarse = collector.waitForPass(8s, 88e6);
+        REQUIRE(coarse != nullptr);
+        const auto distinctNeighbours = [](const SpectrumFramePtr& f, double lowHz, double highHz) {
+            int distinct = 0;
+            for (std::size_t i = 1; i < f->binsDbfs.size(); ++i) {
+                const double hz = f->startHz + f->binWidthHz * static_cast<double>(i);
+                if (hz >= lowHz && hz < highHz && f->binsDbfs[i] != f->binsDbfs[i - 1]) {
+                    ++distinct;
+                }
+            }
+            return distinct;
+        };
+        const int before = distinctNeighbours(coarse, 96e6, 100e6);
+        (*device)->setView(96e6, 100e6);
+        std::this_thread::sleep_for(1500ms);
+        const SpectrumFramePtr zoomed = collector.waitForPass(8s, 88e6);
+        REQUIRE(zoomed != nullptr);
+        CHECK(zoomed->binCount() == coarse->binCount());
+        const int after = distinctNeighbours(zoomed, 96e6, 100e6);
+        INFO("distinct neighbours in the window: before ", before, ", after ", after);
+        CHECK(after > before * 2);
+        (*device)->setView(0.0, 0.0);
 
         // A new run moves the node, and the stream with it.
         Profile run;

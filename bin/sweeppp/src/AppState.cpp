@@ -355,11 +355,7 @@ void AppState::pollDeviceStartup() {
         }
 
         if (m_startupProfile) {
-            for (const auto& [key, value] : m_startupProfile->deviceParameters) {
-                if (auto applied = m_device->setParameter(key, value); !applied) {
-                    logWarn("profile", "{}: {}", key, applied.error().describe());
-                }
-            }
+            applyDeviceParameters(*m_device, m_startupProfile->deviceParameters, "profile");
 
             // Re-applied now that there is a radio to apply it against. It was
             // applied once already, without one, so the window came up showing
@@ -480,11 +476,7 @@ Status AppState::applyProfile(const Profile& profile, DeviceHandling devices) {
     }
 
     if (m_device) {
-        for (const auto& [key, value] : profile.deviceParameters) {
-            if (auto applied = m_device->setParameter(key, value); !applied) {
-                logWarn("profile", "{}: {}", key, applied.error().describe());
-            }
-        }
+        applyDeviceParameters(*m_device, profile.deviceParameters, "profile");
     }
 
     // Last, because the plan is applied against the device that is now open

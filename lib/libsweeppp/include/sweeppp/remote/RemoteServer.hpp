@@ -56,6 +56,12 @@ struct ServerOptions {
     std::uint64_t recordKeepBytes = 0;
     /// ... and while they are older than this, in seconds (0 = no limit).
     double recordKeepSeconds = 0.0;
+    /// Radio watchdog: a run that gets no samples from the radio for this long, in
+    /// seconds, has stalled -- a USB hiccup, a radio wedged in firmware -- and
+    /// the radio is closed, reopened and restarted. If that keeps failing,
+    /// `run()` returns with `watchdogTripped()` set so the process can exit and
+    /// a fresh one (systemd's restart) start clean. 0 disables it.
+    double watchdogSeconds = 20.0;
 
     /// Where the last run configuration is kept, so a node that reboots in the
     /// field picks up the sweep it was running. Empty keeps nothing.
@@ -78,6 +84,35 @@ struct ServerOptions {
 /// noticing yet. The sweep belongs to the node, not to the connection:
 /// a client disconnecting -- or never connecting -- leaves it running, and it
 /// keeps recording.
+/// What the node is doing, in numbers: for `sweeppp-cli doctor`, which runs a
+/// node for a few seconds and judges the radio, the USB link and the CPU by it.
+struct NodeHealth {
+    bool running = false;
+    bool sweeping = false;
+    std::string error;
+    std::string radio;
+    std::string usbLink;
+    std::string fftBackend;
+    double sampleRate = 0.0;
+    double measuredSps = 0.0;
+    double dropFraction = 0.0;
+    double processedFraction = 0.0;
+    double coverage = 0.0;
+    std::uint64_t passes = 0;
+    double sweepRateHzPerSec = 0.0;
+    double predictedPassSeconds = 0.0;
+    std::uint64_t samplesDelivered = 0;
+    /// Samples the radio produced that never reached the host -- USB or CPU
+    /// not keeping up. Unlike dropFraction, which also counts the samples a
+    /// sweep throws away on purpose while the radio settles after a retune.
+    double lostFraction = 0.0;
+    std::uint64_t overruns = 0;
+    /// From the newest completed pass (or frame, for a fixed tune).
+    float clippedFraction = 0.0F;
+    float peakDbfs = -200.0F;
+    double peakHz = 0.0;
+};
+
 class Server {
 public:
     explicit Server(ServerOptions options);
@@ -96,6 +131,12 @@ public:
 
     [[nodiscard]] bool running() const;
 
+    [[nodiscard]] NodeHealth health() const;
+
+    /// The watchdog gave up on recovering the radio in this process; why.
+    [[nodiscard]] bool watchdogTripped() const noexcept { return !m_watchdogFatal.empty(); }
+    [[nodiscard]] const std::string& watchdogReason() const noexcept { return m_watchdogFatal; }
+
 private:
     class Session;
     class Tap;
@@ -109,6 +150,13 @@ private:
     void endRecordingLocked();
     void rotateRecordingIfDue();
     void pruneRecordings();
+
+    /// One watchdog look; called from run() a few times a second.
+    void watchdogTick(std::uint64_t nowNs);
+    /// Closes and reopens the radio and restarts the run on it.
+    [[nodiscard]] Status recoverRadio();
+    void broadcastNotice(std::string_view level, std::string_view message);
+    void broadcastState();
 
     void persistRun();
 
@@ -159,6 +207,13 @@ private:
     FrameBus::SubscriptionId m_recorderSubscription = 0;
     std::uint64_t m_recordingStartedNs = 0;
     std::uint64_t m_lastPruneNs = 0;
+
+    // Watchdog state; run() thread only.
+    std::uint64_t m_watchdogSamples = 0;
+    std::uint64_t m_watchdogLastFrameNs = 0;
+    std::uint64_t m_watchdogLastRecoveryNs = 0;
+    int m_watchdogStrikes = 0;
+    std::string m_watchdogFatal;
 
     Listener m_listener;
     std::mutex m_sessionsMutex;

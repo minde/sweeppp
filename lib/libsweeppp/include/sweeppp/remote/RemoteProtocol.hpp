@@ -38,7 +38,8 @@
 /// compiler; the data plane (`Frame`) is binary.
 namespace sweeppp::remote {
 
-inline constexpr std::uint32_t kProtocolVersion = 1;
+/// 2: frame acknowledgements, zoom detail frames, the node's native bin width.
+inline constexpr std::uint32_t kProtocolVersion = 2;
 inline constexpr std::uint16_t kDefaultPort = 7332;
 
 /// Frames the node sends ahead of the client's acknowledgements.
@@ -191,7 +192,28 @@ struct QuantisedFrame {
     std::uint32_t patchOffset = 0;
     bool keyframe = true;
     std::vector<std::uint8_t> levels;
+
+    /// A detail frame: the client's zoom window at up to the node's own
+    /// resolution, sent just before the overview frame cut from the same
+    /// spectrum. It has its own grid (and shadow) and is not acknowledged; the
+    /// overview that follows is what the client publishes.
+    bool detail = false;
+    /// On an overview frame: a detail grid belongs with it, so the client
+    /// overlays its latest one. Clear means the client draws the overview only.
+    bool hasDetail = false;
+    /// Bin width of the spectrum on the node before reduction -- the finest the
+    /// client could ever be sent, which sets the grid it publishes.
+    double sourceBinWidthHz = 0.0;
 };
+
+/// Paints `src` (a uniform grid) onto `dst` (another), each destination bin
+/// taking the highest source bin it overlaps -- peak-keeping in both
+/// directions, so upsampling repeats a bin and downsampling keeps its maximum.
+/// With `onlyCovered`, destination bins not wholly inside the source's range
+/// are left alone: that is how a detail window is laid over an overview.
+void resamplePeak(double srcStartHz, double srcBinWidthHz, const float* src, std::size_t srcCount,
+                  double dstStartHz, double dstBinWidthHz, float* dst, std::size_t dstCount,
+                  bool onlyCovered);
 
 /// Reduces a frame to at most `maxBins` bins by an integer factor, keeping the
 /// peak of each group -- a narrow carrier must survive the reduction, and an

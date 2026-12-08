@@ -15,7 +15,17 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
+#include <cstdlib>
+#include <cstring>
 #include <format>
+
+
+#if !defined(_WIN32)
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#endif
 
 namespace sweeppp::remote {
 
@@ -59,6 +69,41 @@ bool tokensMatch(std::string_view expected, std::string_view given) {
 
 /// Keeps the newest frame and the newest completed pass for the sessions'
 /// senders. Never blocks: the bus calls it from the sweep thread.
+namespace {
+
+/// sd_notify without libsystemd: a datagram to $NOTIFY_SOCKET, which systemd
+/// sets for Type=notify services. A no-op anywhere else.
+void notifySystemd(std::string_view state) {
+#if !defined(_WIN32)
+    const char* path = std::getenv("NOTIFY_SOCKET");
+    if (path == nullptr || path[0] == '\0') {
+        return;
+    }
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    const std::size_t length = std::strlen(path);
+    if (length >= sizeof(address.sun_path)) {
+        return;
+    }
+    std::memcpy(address.sun_path, path, length);
+    if (address.sun_path[0] == '@') {
+        address.sun_path[0] = '\0'; // abstract namespace
+    }
+    const int fd = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return;
+    }
+    (void)::sendto(fd, state.data(), state.size(), MSG_NOSIGNAL,
+                   reinterpret_cast<const sockaddr*>(&address),
+                   static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + length));
+    ::close(fd);
+#else
+    (void)state;
+#endif
+}
+
+} // namespace
+
 class Server::Tap final : public IFrameConsumer {
 public:
     void onFrame(const SpectrumFramePtr& frame) noexcept override {
@@ -364,6 +409,78 @@ private:
         notice("error", std::format("unknown control '{}'", op));
     }
 
+    /// One grid as the client holds it -- the overview, or the zoom detail --
+    /// and the keyframe/patch encoding against it.
+    struct Stream {
+        std::vector<std::uint8_t> shadow;
+        double startHz = 0.0;
+        double binWidthHz = 0.0;
+        float origin = 0.0F;
+        std::uint64_t lastKeyframeNs = 0;
+        std::vector<std::uint8_t> quantised;
+
+        void reset() { shadow.clear(); }
+
+        /// The frame that brings the client from what it holds to `reduced`,
+        /// or nothing if no byte would change. Grid, origin and offset only;
+        /// the caller stamps the rest.
+        std::optional<QuantisedFrame> encode(const Reduced& reduced, std::uint64_t nowNs) {
+            QuantisedFrame out;
+            out.startHz = reduced.startHz;
+            out.binWidthHz = reduced.binWidthHz;
+            out.gridBins = static_cast<std::uint32_t>(reduced.levels.size());
+
+            const bool sameGrid = shadow.size() == reduced.levels.size() &&
+                                  startHz == reduced.startHz &&
+                                  binWidthHz == reduced.binWidthHz;
+            const bool keyframe = !sameGrid || nowNs - lastKeyframeNs >= kKeyframeIntervalNs;
+            out.originDb = keyframe ? chooseOrigin(reduced.levels) : origin;
+            quantise(reduced.levels, out.originDb, quantised);
+
+            if (keyframe) {
+                out.keyframe = true;
+                out.levels = quantised;
+                shadow = quantised;
+                startHz = reduced.startHz;
+                binWidthHz = reduced.binWidthHz;
+                origin = out.originDb;
+                lastKeyframeNs = nowNs;
+                return out;
+            }
+            std::size_t first = 0;
+            while (first < quantised.size() && quantised[first] == shadow[first]) {
+                ++first;
+            }
+            std::size_t last = quantised.size();
+            while (last > first && quantised[last - 1] == shadow[last - 1]) {
+                --last;
+            }
+            if (first == last) {
+                return std::nullopt;
+            }
+            out.keyframe = false;
+            out.patchOffset = static_cast<std::uint32_t>(first);
+            out.levels.assign(quantised.begin() + static_cast<std::ptrdiff_t>(first),
+                              quantised.begin() + static_cast<std::ptrdiff_t>(last));
+            std::copy(out.levels.begin(), out.levels.end(),
+                      shadow.begin() + static_cast<std::ptrdiff_t>(first));
+            return out;
+        }
+
+        /// A patch that changes nothing, for when the frame itself must reach
+        /// the client (a pass boundary) though none of its bytes moved.
+        [[nodiscard]] QuantisedFrame emptyPatch(const Reduced& reduced) const {
+            QuantisedFrame out;
+            out.startHz = reduced.startHz;
+            out.binWidthHz = reduced.binWidthHz;
+            out.gridBins = static_cast<std::uint32_t>(reduced.levels.size());
+            out.originDb = origin;
+            out.keyframe = false;
+            out.patchOffset = 0;
+            return out;
+        }
+    };
+
     void sendLoop() {
         SpectrumFramePtr lastSent;
         SpectrumFramePtr lastPassSent;
@@ -371,18 +488,13 @@ private:
         std::uint64_t lastPingNs = monotonicNs();
         std::uint64_t lastTelemetryNs = 0;
 
-        // What the client holds, so a frame can be sent as the bins that
-        // changed. Reset by anything that changes the grid.
-        std::vector<std::uint8_t> shadow;
-        double shadowStartHz = 0.0;
-        double shadowBinWidthHz = 0.0;
-        float shadowOrigin = 0.0F;
-        std::uint64_t lastKeyframeNs = 0;
+        // What the client holds of each grid, so a frame can be sent as the
+        // bins that changed.
+        Stream overviewStream;
+        Stream detailStream;
 
         std::optional<AcquisitionConfig> configSent;
         std::uint32_t configGeneration = 0;
-
-        std::vector<std::uint8_t> quantised;
 
         while (m_alive.load()) {
             Prefs prefs;
@@ -405,7 +517,8 @@ private:
             }
             if (m_resync.exchange(false)) {
                 configSent.reset();
-                shadow.clear();
+                overviewStream.reset();
+                detailStream.reset();
                 lastSent.reset();
                 lastPassSent.reset();
             }
@@ -457,70 +570,73 @@ private:
                 config.insert_or_assign("generation", static_cast<std::int64_t>(configGeneration));
                 send(tomlMessage(MessageType::Config, config));
                 configSent = frame->config;
-                shadow.clear();
+                overviewStream.reset();
+                detailStream.reset();
             }
-
-            const Reduced reduced =
-                reduce(*frame, prefs.maxBins, prefs.viewFromHz, prefs.viewToHz);
-
-            QuantisedFrame out;
-            out.configGeneration = configGeneration;
-            out.sequence = frame->sequence;
-            out.wallTimeNs = frame->wallTimeNs;
-            out.sweepPass = frame->sweepPass;
-            out.sweepStep = frame->sweepStep;
-            out.passComplete = frame->passComplete;
-            out.startHz = reduced.startHz;
-            out.binWidthHz = reduced.binWidthHz;
-            out.averageCount = frame->averageCount;
-            out.clippedFraction = frame->clippedFraction;
-            out.gridBins = static_cast<std::uint32_t>(reduced.levels.size());
-
-            const bool sameGrid = shadow.size() == reduced.levels.size() &&
-                                  shadowStartHz == reduced.startHz &&
-                                  shadowBinWidthHz == reduced.binWidthHz;
-            const bool keyframe = !sameGrid || nowNs - lastKeyframeNs >= kKeyframeIntervalNs;
-
-            out.originDb = keyframe ? chooseOrigin(reduced.levels) : shadowOrigin;
-            quantise(reduced.levels, out.originDb, quantised);
 
             lastSent = frame;
             if (frame->passComplete) {
                 lastPassSent = frame;
             }
 
-            if (keyframe) {
-                out.keyframe = true;
-                out.patchOffset = 0;
-                out.levels = quantised;
-                shadow = quantised;
-                shadowStartHz = reduced.startHz;
-                shadowBinWidthHz = reduced.binWidthHz;
-                shadowOrigin = out.originDb;
-                lastKeyframeNs = nowNs;
-            } else {
-                std::size_t first = 0;
-                while (first < quantised.size() && quantised[first] == shadow[first]) {
-                    ++first;
+            // The zoom window, at up to the node's resolution, when the client
+            // is looking at a part of the span and the overview is coarser
+            // than the spectrum there. Cut from the same frame as the overview
+            // and sent just before it, so the client lays the two together.
+            const double frameSpanHz =
+                frame->binWidthHz * static_cast<double>(frame->binsDbfs.size());
+            const Reduced overview = reduce(*frame, prefs.maxBins);
+            std::optional<Reduced> detail;
+            if (prefs.viewToHz > prefs.viewFromHz &&
+                prefs.viewToHz - prefs.viewFromHz < frameSpanHz * 0.9) {
+                Reduced cropped = reduce(*frame, prefs.maxBins, prefs.viewFromHz, prefs.viewToHz);
+                if (!cropped.levels.empty() &&
+                    cropped.binWidthHz < overview.binWidthHz * 0.75) {
+                    detail = std::move(cropped);
                 }
-                std::size_t last = quantised.size();
-                while (last > first && quantised[last - 1] == shadow[last - 1]) {
-                    --last;
+            }
+            if (!detail) {
+                detailStream.reset();
+            }
+
+            const auto stamp = [&](QuantisedFrame& out) {
+                out.configGeneration = configGeneration;
+                out.sequence = frame->sequence;
+                out.wallTimeNs = frame->wallTimeNs;
+                out.sweepPass = frame->sweepPass;
+                out.sweepStep = frame->sweepStep;
+                out.passComplete = frame->passComplete;
+                out.averageCount = frame->averageCount;
+                out.clippedFraction = frame->clippedFraction;
+                out.sourceBinWidthHz = frame->binWidthHz;
+            };
+
+            bool detailSent = false;
+            if (detail) {
+                std::optional<QuantisedFrame> out = detailStream.encode(*detail, nowNs);
+                if (out) {
+                    stamp(*out);
+                    out->detail = true;
+                    send(encodeFrame(*out, prefs.compress));
+                    detailSent = true;
                 }
-                if (first == last && !out.passComplete) {
+            }
+
+            std::optional<QuantisedFrame> out = overviewStream.encode(overview, nowNs);
+            if (!out) {
+                if (!detailSent && !frame->passComplete) {
                     // Nothing the client would see changed; not worth a byte.
                     continue;
                 }
-                out.keyframe = false;
-                out.patchOffset = static_cast<std::uint32_t>(first);
-                out.levels.assign(quantised.begin() + static_cast<std::ptrdiff_t>(first),
-                                  quantised.begin() + static_cast<std::ptrdiff_t>(last));
-                std::copy(out.levels.begin(), out.levels.end(),
-                          shadow.begin() + static_cast<std::ptrdiff_t>(first));
+                // Something must still go out -- a pass boundary, or a detail
+                // that only means anything once an overview carries it.
+                out = overviewStream.emptyPatch(overview);
             }
+            stamp(*out);
+            out->hasDetail = detail.has_value();
 
             m_inFlight.fetch_add(1);
-            send(encodeFrame(out, prefs.compress));
+            send(encodeFrame(*out, prefs.compress));
             m_framesSent.fetch_add(1, std::memory_order_relaxed);
             lastSendNs = monotonicNs();
         }
@@ -650,12 +766,16 @@ Status Server::open() {
     }
     logInfo("remote", "listening on {}:{}{}", m_options.listenAddress, m_options.port,
             m_options.token.empty() ? " (no token)" : "");
+    notifySystemd("READY=1");
     return ok();
 }
 
 Status Server::applyRun(const Profile& run, bool start) {
     {
         const std::lock_guard lock(m_engineMutex);
+        if (!m_device) {
+            return fail(ErrorCode::Unavailable, "the radio is not open");
+        }
         stopLocked();
         m_run = run;
         // A client's profile names its own device -- "remote" at some address.
@@ -668,11 +788,17 @@ Status Server::applyRun(const Profile& run, bool start) {
         // whatever happens to be on the node's disk.
         m_run.sweepPlan.antennaRouting = false;
 
-        for (const auto& [key, value] : m_run.deviceParameters) {
-            if (auto applied = m_device->setParameter(key, value); !applied) {
-                logWarn("remote", "{}: {}", key, applied.error().describe());
-            }
-        }
+        applyDeviceParameters(*m_device, m_run.deviceParameters, "remote");
+        // And forgotten: the kept run (and what clients are shown) holds only
+        // settings this radio has, so a run saved on another radio cleans
+        // itself up rather than being carried, and skipped, forever.
+        const auto declaredSpan = m_device->parameters();
+        const std::vector<SdrParameter> declared(declaredSpan.begin(), declaredSpan.end());
+        std::erase_if(m_run.deviceParameters, [&declared](const auto& entry) {
+            return std::ranges::none_of(declared, [&entry](const SdrParameter& parameter) {
+                return parameter.key == entry.first;
+            });
+        });
 
         if (start) {
             if (auto started = startLocked(); !started) {
@@ -685,6 +811,52 @@ Status Server::applyRun(const Profile& run, bool start) {
     return ok();
 }
 
+NodeHealth Server::health() const {
+    NodeHealth out;
+    const Tap::Snapshot snapshot = m_tap->snapshot();
+    const std::lock_guard lock(m_engineMutex);
+    out.running = m_running;
+    out.sweeping = m_run.sweeping;
+    out.error = m_lastError;
+    if (m_device) {
+        out.radio = m_device->info().label;
+        out.usbLink = m_device->info().linkDescription;
+        out.sampleRate =
+            m_run.sweeping
+                ? m_run.sweepPlan.sampleRate
+                : asDouble(m_device->getParameter("sample_rate").value_or(SdrValue{0.0}));
+    }
+    out.fftBackend = m_backend != nullptr ? std::string(m_backend->name()) : std::string{};
+    const TelemetrySnapshot& stats = m_telemetry.snapshot();
+    out.measuredSps = stats.stream.measuredSps;
+    out.dropFraction = stats.stream.dropFraction;
+    out.processedFraction = stats.process.processedFraction;
+    out.samplesDelivered = m_telemetry.stream().samplesDelivered.load(std::memory_order_relaxed);
+    const auto lost = m_telemetry.stream().samplesLostAtSource.load(std::memory_order_relaxed);
+    if (out.samplesDelivered + lost > 0) {
+        out.lostFraction =
+            static_cast<double>(lost) / static_cast<double>(out.samplesDelivered + lost);
+    }
+    out.overruns = m_telemetry.stream().deviceOverruns.load(std::memory_order_relaxed);
+    if (m_engine) {
+        out.passes = m_engine->passCount();
+        out.coverage = m_engine->lastPassCoverage();
+        out.sweepRateHzPerSec = m_engine->measuredSweepRateHzPerSec();
+        out.predictedPassSeconds = m_engine->schedule().estimatedPassSeconds;
+    }
+    const SpectrumFramePtr frame = snapshot.latestPass ? snapshot.latestPass : snapshot.latest;
+    if (frame) {
+        out.clippedFraction = frame->clippedFraction;
+        for (std::size_t i = 0; i < frame->binsDbfs.size(); ++i) {
+            if (frame->binsDbfs[i] > out.peakDbfs) {
+                out.peakDbfs = frame->binsDbfs[i];
+                out.peakHz = frame->startHz + frame->binWidthHz * (static_cast<double>(i) + 0.5);
+            }
+        }
+    }
+    return out;
+}
+
 bool Server::running() const {
     const std::lock_guard lock(m_engineMutex);
     return m_running;
@@ -693,6 +865,9 @@ bool Server::running() const {
 Status Server::startLocked() {
     if (m_running) {
         return ok();
+    }
+    if (!m_device) {
+        return fail(ErrorCode::Unavailable, "the radio is not open");
     }
     m_lastError.clear();
     m_telemetry.reset();
@@ -807,6 +982,9 @@ void Server::stopLocked() {
 }
 
 Status Server::setParameterLocked(const std::string& key, const SdrValue& value) {
+    if (!m_device) {
+        return fail(ErrorCode::Unavailable, "the radio is not open");
+    }
     // Sample rate on a sweep belongs to the plan, as on the desktop: the
     // engine sets the radio from it on every start.
     if (key == "sample_rate" && m_run.sweeping) {
@@ -987,6 +1165,9 @@ void Server::persistRun() {
                          std::string(m_backend != nullptr ? m_backend->name() : std::string_view{}));
 
     const std::lock_guard lock(m_engineMutex);
+    if (!m_device) {
+        return out;
+    }
     out.insert_or_assign("device", toToml(m_device->info()));
 
     ::toml::array parameters;
@@ -1021,6 +1202,9 @@ void Server::persistRun() {
     const std::lock_guard lock(m_engineMutex);
     ::toml::table out;
     out.insert_or_assign("running", m_running);
+    if (!m_device) {
+        return out;
+    }
     out.insert_or_assign("sweeping", m_run.sweeping);
     out.insert_or_assign("error", m_lastError);
     out.insert_or_assign("profile", m_run.toTable());
@@ -1056,7 +1240,8 @@ void Server::persistRun() {
                              static_cast<std::int64_t>(m_recorder->bytesWritten()));
     }
     ::toml::table health;
-    for (const auto& reading : m_device->healthReadings()) {
+    for (const auto& reading :
+         m_device ? m_device->healthReadings() : decltype(m_device->healthReadings()){}) {
         health.insert_or_assign(reading.label, reading.value);
     }
     out.insert_or_assign("health", std::move(health));
@@ -1121,9 +1306,134 @@ void Server::run(const std::atomic<bool>& interrupted) {
                 m_lastPruneNs = now;
             }
             reapSessions();
+            watchdogTick(now);
+            if (watchdogTripped()) {
+                return;
+            }
+            // systemd's own watchdog (WatchdogSec= in the unit): this loop
+            // reaching here is the proof of life, so a node hung inside a
+            // driver call -- which no in-process check can undo -- is killed
+            // and restarted.
+            notifySystemd("WATCHDOG=1");
             lastSampleNs = now;
         }
     }
+}
+
+void Server::broadcastNotice(std::string_view level, std::string_view message) {
+    std::vector<std::shared_ptr<Session>> sessions;
+    {
+        const std::lock_guard lock(m_sessionsMutex);
+        sessions = m_sessions;
+    }
+    for (const auto& session : sessions) {
+        session->notice(level, message);
+    }
+}
+
+void Server::broadcastState() {
+    std::vector<std::shared_ptr<Session>> sessions;
+    {
+        const std::lock_guard lock(m_sessionsMutex);
+        sessions = m_sessions;
+    }
+    for (const auto& session : sessions) {
+        session->sendState();
+    }
+}
+
+void Server::watchdogTick(std::uint64_t nowNs) {
+    if (m_options.watchdogSeconds <= 0.0) {
+        return;
+    }
+    const auto limitNs = static_cast<std::uint64_t>(m_options.watchdogSeconds * 1e9);
+    constexpr std::uint64_t kHealthyResetNs = 600'000'000'000ULL; // 10 min
+    constexpr int kMaxStrikes = 3;
+
+    // Samples from the radio, not frames: with the radio silent the sweep
+    // engine still publishes passes -- every step marked unmeasured -- so a
+    // frame count would look healthy through a dead stream. The raw counter,
+    // not the smoothed rate, which only ever decays towards zero.
+    bool running = false;
+    bool delivering = false;
+    {
+        const std::lock_guard lock(m_engineMutex);
+        running = m_running;
+        const std::uint64_t samples =
+            m_telemetry.stream().samplesDelivered.load(std::memory_order_relaxed);
+        delivering = samples != m_watchdogSamples;
+        m_watchdogSamples = samples;
+    }
+
+    if (!running) {
+        // Stopped on purpose; nothing to watch. Starting again starts the clock.
+        m_watchdogLastFrameNs = nowNs;
+        return;
+    }
+    if (delivering) {
+        m_watchdogLastFrameNs = nowNs;
+        if (m_watchdogStrikes > 0 && nowNs - m_watchdogLastRecoveryNs > kHealthyResetNs) {
+            m_watchdogStrikes = 0;
+        }
+        return;
+    }
+    if (m_watchdogLastFrameNs == 0 || nowNs - m_watchdogLastFrameNs < limitNs) {
+        if (m_watchdogLastFrameNs == 0) {
+            m_watchdogLastFrameNs = nowNs;
+        }
+        return;
+    }
+
+    // Stalled.
+    const std::string what = std::format("no samples from the radio for {:.0f} s",
+                                         static_cast<double>(nowNs - m_watchdogLastFrameNs) / 1e9);
+    if (m_watchdogFatal.empty() && ++m_watchdogStrikes > kMaxStrikes) {
+        m_watchdogFatal = what + ", and restarting it has not helped";
+    }
+    if (!m_watchdogFatal.empty()) {
+        logError("remote", "watchdog: {}; exiting so the service restarts", m_watchdogFatal);
+        broadcastNotice("error", std::format("node: {}; restarting the node", m_watchdogFatal));
+        return;
+    }
+    logWarn("remote", "watchdog: {}; reopening the radio (attempt {})", what, m_watchdogStrikes);
+    broadcastNotice("warning", std::format("node: {}; restarting the radio", what));
+    m_watchdogLastRecoveryNs = nowNs;
+    if (auto recovered = recoverRadio(); !recovered) {
+        // The radio is gone from the bus, or will not open. Waiting for it is
+        // the service manager's job: exit, and each restart (every few seconds
+        // under the systemd unit) tries to open it afresh until it is back.
+        m_watchdogFatal = std::format("{}, and reopening the radio failed: {}", what,
+                                      recovered.error().describe());
+        logError("remote", "watchdog: {}; exiting so the service restarts", m_watchdogFatal);
+        broadcastNotice("error", std::format("node: {}; restarting the node", m_watchdogFatal));
+        return;
+    }
+    m_watchdogLastFrameNs = monotonicNs();
+}
+
+Status Server::recoverRadio() {
+    {
+        const std::lock_guard lock(m_engineMutex);
+        stopLocked();
+        // Closed before reopening: one process cannot hold the same radio
+        // twice, and a fresh open is what clears a wedged USB stream.
+        m_device.reset();
+        auto device = SdrDeviceManager::instance().openSpecifier(m_options.deviceSpecifier);
+        if (!device) {
+            m_lastError = device.error().describe();
+            return std::unexpected(device.error());
+        }
+        m_device = std::move(*device);
+        applyDeviceParameters(*m_device, m_run.deviceParameters, "remote");
+        if (auto started = startLocked(); !started) {
+            m_lastError = started.error().describe();
+            return started;
+        }
+    }
+    logInfo("remote", "watchdog: radio reopened and the run restarted");
+    broadcastNotice("info", "node: radio restarted; sweeping again");
+    broadcastState();
+    return ok();
 }
 
 } // namespace sweeppp::remote

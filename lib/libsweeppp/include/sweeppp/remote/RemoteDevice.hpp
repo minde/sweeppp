@@ -82,6 +82,13 @@ public:
     /// and recording when nobody is watching.
     void detach();
 
+    /// The frequency window the operator is looking at; zero width for the
+    /// whole span. The node then sends that window at up to its own
+    /// resolution alongside the overview, so zooming in shows real detail
+    /// rather than the overview's widened bins. Cheap to call every UI frame:
+    /// the link sends it only once it has been steady for a moment.
+    void setView(double fromHz, double toHz);
+
     /// Whether this client wants frames: set by `run` and `attach`, cleared by
     /// `stopRun`, `detach`, and a run the node could not start.
     [[nodiscard]] bool active() const noexcept { return m_active.load(); }
@@ -102,7 +109,7 @@ private:
     void adoptWelcome(const ::toml::table& welcome);
     void adoptState(const ::toml::table& state);
     void handle(const Message& message);
-    void handleFrame(const Message& message);
+    void handleFrame(const QuantisedFrame& frame);
     void linkLoop(std::stop_token stop);
     [[nodiscard]] Status sendControl(const ::toml::table& control);
     void sendStreamPrefs();
@@ -145,14 +152,31 @@ private:
     bool m_compress = true;
     bool m_partials = true;
 
+    // The zoom window (guarded by m_mutex); sent once it stops moving.
+    double m_viewFromHz = 0.0;
+    double m_viewToHz = 0.0;
+    double m_viewSentFromHz = 0.0;
+    double m_viewSentToHz = 0.0;
+    std::uint64_t m_viewChangedNs = 0;
+
+    /// One grid as the node last described it: the overview, or the detail.
+    struct Grid {
+        std::vector<std::uint8_t> levels;
+        double startHz = 0.0;
+        double binWidthHz = 0.0;
+        float origin = 0.0F;
+        std::uint32_t generation = 0;
+        bool valid = false;
+
+        /// Applies a keyframe or a patch; false if a patch does not fit.
+        bool apply(const QuantisedFrame& frame);
+        [[nodiscard]] std::vector<float> dequantised() const;
+    };
+
     // Decoding state; touched only by the link thread.
     std::map<std::uint32_t, AcquisitionConfig> m_configs;
-    std::vector<std::uint8_t> m_grid;
-    double m_gridStartHz = 0.0;
-    double m_gridBinWidthHz = 0.0;
-    float m_gridOrigin = 0.0F;
-    std::uint32_t m_gridGeneration = 0;
-    bool m_gridValid = false;
+    Grid m_overview;
+    Grid m_detail;
     std::uint64_t m_sequence = 0;
 
     std::mutex m_sinkMutex;
