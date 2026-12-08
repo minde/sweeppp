@@ -5,6 +5,7 @@
 
 #include "sweeppp/core/Log.hpp"
 #include "sweeppp/core/Toml.hpp"
+#include "sweeppp/sdr/ISdrDevice.hpp"
 
 #include <algorithm>
 #include <array>
@@ -529,6 +530,28 @@ Result<Profile> Profile::fromTable(const ::toml::table& source, std::string_view
     }
 
     return profile;
+}
+
+std::size_t applyDeviceParameters(ISdrDevice& device,
+                                  const std::vector<std::pair<std::string, SdrValue>>& parameters,
+                                  std::string_view logCategory) {
+    // Copied: applying a setting may rebuild the list a span would point into.
+    const auto declaredSpan = device.parameters();
+    const std::vector<SdrParameter> declared(declaredSpan.begin(), declaredSpan.end());
+    std::size_t skipped = 0;
+    for (const auto& [key, value] : parameters) {
+        const bool known = std::ranges::any_of(
+            declared, [&key](const SdrParameter& parameter) { return parameter.key == key; });
+        if (!known) {
+            logDebug(logCategory, "skipped '{}': not a setting of {}", key, device.info().label);
+            ++skipped;
+            continue;
+        }
+        if (auto applied = device.setParameter(key, value); !applied) {
+            logWarn(logCategory, "{}: {}", key, applied.error().describe());
+        }
+    }
+    return skipped;
 }
 
 } // namespace sweeppp

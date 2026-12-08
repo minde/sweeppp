@@ -788,11 +788,17 @@ Status Server::applyRun(const Profile& run, bool start) {
         // whatever happens to be on the node's disk.
         m_run.sweepPlan.antennaRouting = false;
 
-        for (const auto& [key, value] : m_run.deviceParameters) {
-            if (auto applied = m_device->setParameter(key, value); !applied) {
-                logWarn("remote", "{}: {}", key, applied.error().describe());
-            }
-        }
+        applyDeviceParameters(*m_device, m_run.deviceParameters, "remote");
+        // And forgotten: the kept run (and what clients are shown) holds only
+        // settings this radio has, so a run saved on another radio cleans
+        // itself up rather than being carried, and skipped, forever.
+        const auto declaredSpan = m_device->parameters();
+        const std::vector<SdrParameter> declared(declaredSpan.begin(), declaredSpan.end());
+        std::erase_if(m_run.deviceParameters, [&declared](const auto& entry) {
+            return std::ranges::none_of(declared, [&entry](const SdrParameter& parameter) {
+                return parameter.key == entry.first;
+            });
+        });
 
         if (start) {
             if (auto started = startLocked(); !started) {
@@ -1418,11 +1424,7 @@ Status Server::recoverRadio() {
             return std::unexpected(device.error());
         }
         m_device = std::move(*device);
-        for (const auto& [key, value] : m_run.deviceParameters) {
-            if (auto applied = m_device->setParameter(key, value); !applied) {
-                logWarn("remote", "{}: {}", key, applied.error().describe());
-            }
-        }
+        applyDeviceParameters(*m_device, m_run.deviceParameters, "remote");
         if (auto started = startLocked(); !started) {
             m_lastError = started.error().describe();
             return started;

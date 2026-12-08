@@ -177,6 +177,21 @@ TEST_CASE("remote: detail flags and the source bin width cross the wire") {
     CHECK(decoded->hasDetail);
 }
 
+TEST_CASE("remote: saved settings of another radio are skipped, not forced on this one") {
+    registerBuiltinSdrDevices();
+    auto device = SdrDeviceManager::instance().openSpecifier("synthetic");
+    REQUIRE(device);
+    // `lna_gain` is a HackRF setting; the synthetic radio has `noise_floor`.
+    const std::vector<std::pair<std::string, SdrValue>> saved{
+        {"lna_gain", SdrValue{24.0}},
+        {"noise_floor", SdrValue{-90.0}},
+    };
+    CHECK(applyDeviceParameters(**device, saved, "test") == 1);
+    const auto floor = (*device)->getParameter("noise_floor");
+    REQUIRE(floor);
+    CHECK(asDouble(*floor) == doctest::Approx(-90.0));
+}
+
 /// Collects frames from a bus for the end-to-end tests.
 class Collector final : public IFrameConsumer {
 public:

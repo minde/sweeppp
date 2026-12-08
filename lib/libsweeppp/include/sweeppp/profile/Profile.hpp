@@ -91,4 +91,18 @@ struct Profile {
     [[nodiscard]] std::vector<std::pair<std::string, SdrValue>> entries() const;
 };
 
+class ISdrDevice;
+
+/// Applies saved radio settings to `device`, skipping any it does not declare.
+///
+/// A profile (or a node's kept run) remembers the settings of the radio it was
+/// saved with. Opened against a different one -- a synthetic test radio's
+/// `emitters` and `noise_floor` sent to a HackRF -- those keys mean nothing, and
+/// warning about each on every start teaches the operator to ignore warnings.
+/// They are skipped quietly (logged at debug); a setting the radio does have
+/// but refuses still warns. Returns how many were skipped.
+std::size_t applyDeviceParameters(ISdrDevice& device,
+                                  const std::vector<std::pair<std::string, SdrValue>>& parameters,
+                                  std::string_view logCategory);
+
 } // namespace sweeppp
