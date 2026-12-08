@@ -376,9 +376,19 @@ Result<Profile> Profile::load(const std::filesystem::path& path) {
     if (!table) {
         return std::unexpected(table.error());
     }
+    return fromTable(*table, path.stem().string(), path.string());
+}
+
+::toml::table Profile::toTable() const {
+    return buildTable(*this);
+}
+
+Result<Profile> Profile::fromTable(const ::toml::table& source, std::string_view fallbackName,
+                                   std::string_view origin) {
+    const ::toml::table* table = &source;
 
     Profile profile;
-    profile.name = toml_util::getString(*table, "profile.name", path.stem().string());
+    profile.name = toml_util::getString(*table, "profile.name", std::string(fallbackName));
     profile.sweeping = toml_util::getBool(*table, "profile.sweeping", true);
 
     profile.deviceDriver = toml_util::getString(*table, "device.driver", "");
@@ -398,7 +408,7 @@ Result<Profile> Profile::load(const std::filesystem::path& path) {
     if (auto plan = SweepPlan::fromTable(*table)) {
         profile.sweepPlan = std::move(*plan);
     } else {
-        logWarn("profile", "{}: {}", path.string(), plan.error().describe());
+        logWarn("profile", "{}: {}", origin, plan.error().describe());
     }
 
     const PipelineConfig defaults;

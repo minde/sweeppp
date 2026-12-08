@@ -11,13 +11,13 @@
 
 namespace sweeppp::cli {
 
-/// Subcommands. All of them work except `serve`, which reports that it is not
-/// available yet rather than failing obscurely.
+/// Subcommands.
 enum class Command {
     Sweep,     ///< Headless sweep to CSV. The perf and CI harness.
     Calibrate, ///< Learn the receiver's floor and spurs, antenna off.
     Record,    ///< Headless capture to .sweeps.
     Serve,     ///< Remote server: engine plus protocol endpoint.
+    Watch,     ///< Remote client: connect to a node and print what arrives.
     Replay,    ///< Play back a .sweeps file.
     Info,      ///< Describe devices, backends, or a .sweeps file.
     Extract,   ///< Cut a time+frequency range out of a .sweeps file.
@@ -93,6 +93,21 @@ struct Options {
     std::string listenAddress = "127.0.0.1";
     std::uint16_t port = 7332;
     std::string token;
+    /// Record every run here, one .sweeps file per run and per rotation.
+    std::string recordDir;
+    double recordRotateSeconds = 3600.0;
+    std::uint32_t recordBins = 8192;
+    /// Delete the oldest recordings beyond this total size / age (0 = keep all).
+    std::uint64_t recordKeepBytes = 0;
+    double recordKeepSeconds = 0.0;
+    /// Where the node keeps its last run. Empty means the config folder's
+    /// remote-server.toml; `--no-state` keeps none.
+    std::string stateFile;
+    bool noState = false;
+    /// Start sweeping at launch instead of waiting for a client.
+    bool autostart = false;
+    /// Listen beyond loopback without a token. Refused unless asked for.
+    bool allowNoToken = false;
 
     /// extract
     double fromSeconds = 0.0;

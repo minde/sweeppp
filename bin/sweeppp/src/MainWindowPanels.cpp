@@ -493,7 +493,7 @@ void readoutRow(const char* label, const std::string& value, const char* tooltip
 /// ends are what a comparison uses. Callers keep the full string for the
 /// tooltip.
 /// What can be reached over the network, and how a typed address becomes the
-/// id its driver opens. A Sweep++ server is the next row.
+/// id its driver opens.
 struct NetworkKind {
     const char* label;  ///< "PlutoSDR"
     const char* driver; ///< "pluto"
@@ -506,6 +506,13 @@ constexpr std::array kNetworkKinds{
                 .driver = "pluto",
                 .hint = "192.168.2.1 or pluto.local",
                 .scheme = "ip:"},
+    // A radio on another machine running `sweeppp-cli serve`: the sweep runs
+    // there and only finished spectrum crosses the link. A token, when the
+    // node wants one, goes in front of the address.
+    NetworkKind{.label = "Sweep++ node",
+                .driver = "remote",
+                .hint = "token@node:7332 or 100.64.0.7",
+                .scheme = "tcp:"},
 };
 
 /// What was typed, without the spaces a paste brings along.

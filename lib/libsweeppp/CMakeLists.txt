@@ -33,6 +33,10 @@ set(SWEEPPP_SOURCES
     src/plugin/PluginSearchPath.cpp
     src/plugin/PluginSettings.cpp
 
+    src/remote/RemoteDevice.cpp
+    src/remote/RemoteProtocol.cpp
+    src/remote/RemoteServer.cpp
+
     src/rf/Antenna.cpp
     src/rf/AntennaAssignments.cpp
     src/rf/IRfPath.cpp
@@ -77,6 +81,18 @@ target_include_directories(sweeppp
 target_link_libraries(sweeppp
     PUBLIC  sweeps::sweepsfile tomlplusplus::tomlplusplus Threads::Threads
     PRIVATE sweeppp_warnings ${CMAKE_DL_LIBS})
+
+# zlib -- the remote link's frame compression, and nothing else. Optional: a
+# build without it streams frames uncompressed, at about twice the bytes, and
+# reads a compressing server only once compression is turned off there.
+find_package(ZLIB QUIET)
+if(ZLIB_FOUND)
+    target_link_libraries(sweeppp PRIVATE ZLIB::ZLIB)
+    target_compile_definitions(sweeppp PRIVATE SWEEPPP_REMOTE_HAVE_ZLIB=1)
+else()
+    target_compile_definitions(sweeppp PRIVATE SWEEPPP_REMOTE_HAVE_ZLIB=0)
+    message(STATUS "zlib not found: remote frames will not be compressed")
+endif()
 
 # dbghelp is the crash handler's, and nothing else in the tree needs it:
 # turning a captured return address into a name is SymFromAddr's job, and the
