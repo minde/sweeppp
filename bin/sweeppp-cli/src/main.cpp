@@ -31,6 +31,9 @@
 #include <sweeppp/pipeline/FrameBus.hpp>
 #include <sweeppp/pipeline/Pipeline.hpp>
 #include <sweeppp/plugin/PluginHost.hpp>
+#include <sweeppp/profile/Profile.hpp>
+#include <sweeppp/remote/RemoteDevice.hpp>
+#include <sweeppp/remote/RemoteServer.hpp>
 #include <sweeppp/rf/Antenna.hpp>
 #include <sweeppp/rf/AntennaAssignments.hpp>
 #include <sweeppp/rf/IRfPath.hpp>
@@ -1407,12 +1410,208 @@ int runExtract(const Options& options) {
     return sweeps::cli::runExtract(extract, std::cout, std::cerr);
 }
 
-int runNotYetImplemented(std::string_view command) {
-    std::println(stderr,
-                 "sweeppp-cli: '{}' is not available yet.\n"
-                 "Run `sweeppp-cli help` for what does work.",
-                 command);
-    return 2;
+[[nodiscard]] bool isLoopback(std::string_view address) {
+    return address == "127.0.0.1" || address == "::1" || address == "localhost" ||
+           address.starts_with("127.");
+}
+
+/// The run `--start`/`--stop` and the analysis options describe, for a node
+/// that should come up on a range rather than on whatever it last ran.
+Profile runFromOptions(const Options& options) {
+    Profile run;
+    run.name = "remote";
+    run.sweeping = options.startHz > 0.0 && options.stopHz > options.startHz;
+    run.sweepPlan.name = "remote";
+    if (run.sweeping) {
+        run.sweepPlan.segments = {SweepSegment{.startHz = options.startHz, .stopHz = options.stopHz}};
+        run.sweepPlan.applyMode(SweepMode::Fast);
+    }
+    run.sweepPlan.sampleRate = options.sampleRate;
+    if (auto window = windowTypeFromString(options.window)) {
+        run.sweepPlan.window = *window;
+        run.pipeline.window = *window;
+    }
+    if (options.rbwHz > 0.0) {
+        run.sweepPlan.rbwHz = options.rbwHz;
+    }
+    if (options.averageCount > 1) {
+        run.sweepPlan.averageCount = options.averageCount;
+    }
+    run.pipeline.fftSize = options.fftSize;
+    run.pipeline.overlap = options.overlap;
+    run.pipeline.averageCount = options.averageCount;
+    run.pipeline.workerCount = options.workerCount;
+    run.corrections.dcRemoval = options.dcRemoval;
+    run.corrections.flatten = options.flatten;
+    run.corrections.spurMask = options.spurMask;
+    run.deviceParameters.emplace_back("sample_rate", SdrValue{options.sampleRate});
+    run.deviceParameters.emplace_back("center_hz", SdrValue{options.centerHz});
+    for (const auto& [key, text] : options.deviceParameters) {
+        // Typed by the radio when applied; a number written as one stays one.
+        if (auto number = toml_util::parseFrequency(text)) {
+            run.deviceParameters.emplace_back(key, SdrValue{*number});
+        } else if (text == "true" || text == "on" || text == "yes") {
+            run.deviceParameters.emplace_back(key, SdrValue{true});
+        } else if (text == "false" || text == "off" || text == "no") {
+            run.deviceParameters.emplace_back(key, SdrValue{false});
+        } else {
+            run.deviceParameters.emplace_back(key, SdrValue{text});
+        }
+    }
+    return run;
+}
+
+int runServe(const Options& options) {
+    registerBuiltinsAndPlugins();
+    Log::setLevel(options.verbose ? LogLevel::Debug
+                  : options.quiet ? LogLevel::Warn
+                                  : LogLevel::Info);
+
+    if (!isLoopback(options.listenAddress) && options.token.empty() && !options.allowNoToken) {
+        std::println(stderr,
+                     "sweeppp-cli: listening on {} without --token would let anyone who can reach "
+                     "it drive the radio. Give a --token, or --allow-no-token if the network "
+                     "itself is private.",
+                     options.listenAddress);
+        return 1;
+    }
+
+    remote::ServerOptions serverOptions;
+    serverOptions.listenAddress = options.listenAddress;
+    serverOptions.port = options.port;
+    serverOptions.token = options.token;
+    serverOptions.deviceSpecifier = options.device;
+    serverOptions.fftBackend = options.fftBackend;
+    serverOptions.autostart = options.autostart;
+    serverOptions.recordRotateSeconds = options.recordRotateSeconds;
+    serverOptions.recordBinsPerLine = options.recordBins;
+    serverOptions.recordKeepBytes = options.recordKeepBytes;
+    serverOptions.recordKeepSeconds = options.recordKeepSeconds;
+    if (!options.recordDir.empty()) {
+        serverOptions.recordDirectory = options.recordDir;
+    }
+    if (!options.noState) {
+        serverOptions.stateFile = options.stateFile.empty()
+                                      ? Paths::instance().configDir() / "remote-server.toml"
+                                      : std::filesystem::path(options.stateFile);
+    }
+    const bool rangeGiven = options.startHz > 0.0 && options.stopHz > options.startHz;
+    if (rangeGiven) {
+        serverOptions.initialRun = runFromOptions(options);
+    }
+
+    remote::Server server(std::move(serverOptions));
+    if (auto opened = server.open(); !opened) {
+        std::println(stderr, "sweeppp-cli: {}", opened.error().describe());
+        return 1;
+    }
+
+    std::signal(SIGINT, handleInterrupt);
+    std::signal(SIGTERM, handleInterrupt);
+    if (!options.quiet) {
+        std::println(stderr, "sweeppp-cli: serving on {}:{}; Ctrl-C to stop", options.listenAddress,
+                     options.port);
+    }
+    server.run(g_interrupted);
+    return 0;
+}
+
+/// Prints one line per completed pass a node sends, with the link's own
+/// numbers. For checking a field link from a terminal, before or instead of
+/// the desktop.
+class PassPrinter final : public IFrameConsumer {
+public:
+    explicit PassPrinter(const remote::RemoteDevice& device) : m_device(device) {}
+
+    void onFrame(const SpectrumFramePtr& frame) noexcept override {
+        ++m_frames;
+        if (!frame->passComplete) {
+            return;
+        }
+        std::size_t measuredBins = 0;
+        float peak = kUnmeasuredDbfs;
+        std::size_t peakBin = 0;
+        for (std::size_t i = 0; i < frame->binsDbfs.size(); ++i) {
+            const float level = frame->binsDbfs[i];
+            if (measured(level)) {
+                ++measuredBins;
+                if (level > peak) {
+                    peak = level;
+                    peakBin = i;
+                }
+            }
+        }
+        std::string link;
+        for (const auto& reading : m_device.healthReadings()) {
+            if (reading.label == "Downlink" || reading.label == "Round trip") {
+                link += std::format("  {} {}", reading.label, reading.value);
+            }
+        }
+        // How old the pass is on arrival: the number that says whether a slow
+        // link is building up lag. Needs the two clocks roughly in step (NTP).
+        const double ageMs =
+            (static_cast<double>(wallClockNs()) - static_cast<double>(frame->wallTimeNs)) / 1e6;
+        std::println("pass {:>6}  {} - {}  {} bins ({:.0f}% measured)  peak {:.1f} dBFS @ {}  "
+                     "age {:.0f} ms  frames {}{}",
+                     frame->sweepPass, toml_util::formatFrequencyShort(frame->startHz),
+                     toml_util::formatFrequencyShort(frame->stopHz()), frame->binCount(),
+                     100.0 * static_cast<double>(measuredBins) /
+                         static_cast<double>(std::max<std::size_t>(frame->binCount(), 1)),
+                     peak,
+                     toml_util::formatFrequencyShort(frame->startHz +
+                                                     frame->binWidthHz *
+                                                         (static_cast<double>(peakBin) + 0.5)),
+                     ageMs, m_frames, link);
+    }
+
+    [[nodiscard]] std::string_view consumerName() const noexcept override { return "watch"; }
+
+private:
+    const remote::RemoteDevice& m_device;
+    std::uint64_t m_frames = 0;
+};
+
+int runWatch(const Options& options) {
+    Log::setLevel(options.verbose ? LogLevel::Debug : LogLevel::Warn);
+    if (options.inputPath.empty()) {
+        std::println(stderr, "sweeppp-cli: watch needs a node: [token@]host[:port]");
+        return 1;
+    }
+    std::string address = options.inputPath;
+    if (!options.token.empty() && address.find('@') == std::string::npos) {
+        address = options.token + "@" + address;
+    }
+
+    auto device = remote::RemoteDevice::connect(address);
+    if (!device) {
+        std::println(stderr, "sweeppp-cli: {}", device.error().describe());
+        return 1;
+    }
+    std::println("connected: {}  node {}", (*device)->info().label,
+                 (*device)->nodeRunning() ? "running" : "stopped");
+
+    FrameBus bus;
+    PassPrinter printer(**device);
+    bus.subscribe(&printer);
+    (*device)->setFrameSink(&bus);
+    if (auto attached = (*device)->attach(); !attached) {
+        std::println(stderr, "sweeppp-cli: {}", attached.error().describe());
+        return 1;
+    }
+
+    std::signal(SIGINT, handleInterrupt);
+    const auto until = std::chrono::steady_clock::now() +
+                       std::chrono::milliseconds(static_cast<std::int64_t>(
+                           (options.durationSeconds > 0 ? options.durationSeconds : 1e9) * 1000));
+    while (!g_interrupted.load() && std::chrono::steady_clock::now() < until) {
+        for (const auto& [level, message] : (*device)->takeNotices()) {
+            std::println(stderr, "node {}: {}", level, message);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+    // Leaves the node as it was found: watching is not driving.
+    (*device)->detach();
+    return 0;
 }
 
 } // namespace
@@ -1465,7 +1664,9 @@ int main(int argc, char** argv) {
         return runExtract(*options);
 
     case Command::Serve:
-        return runNotYetImplemented("serve");
+        return runServe(*options);
+    case Command::Watch:
+        return runWatch(*options);
     }
 
     return 0;

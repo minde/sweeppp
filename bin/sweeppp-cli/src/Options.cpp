@@ -3,12 +3,63 @@
 
 #include "Options.hpp"
 
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <print>
 #include <string_view>
 #include <sweeppp/core/Toml.hpp>
 
 namespace sweeppp::cli {
 namespace {
+
+/// "200G", "1.5T", "500M", "4096": binary multiples, an optional trailing "B"
+/// or "iB" ("200GB", "200GiB" mean the same). For --record-keep.
+Result<std::uint64_t> parseByteSize(std::string_view text) {
+    std::string cleaned;
+    for (const char ch : text) {
+        if (std::isspace(static_cast<unsigned char>(ch)) == 0) {
+            cleaned.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(ch))));
+        }
+    }
+    if (cleaned.ends_with("IB")) {
+        cleaned.resize(cleaned.size() - 2);
+    } else if (cleaned.ends_with("B")) {
+        cleaned.resize(cleaned.size() - 1);
+    }
+    double multiplier = 1.0;
+    if (!cleaned.empty()) {
+        switch (cleaned.back()) {
+        case 'K': multiplier = 1024.0; break;
+        case 'M': multiplier = 1024.0 * 1024.0; break;
+        case 'G': multiplier = 1024.0 * 1024.0 * 1024.0; break;
+        case 'T': multiplier = 1024.0 * 1024.0 * 1024.0 * 1024.0; break;
+        default: break;
+        }
+        if (multiplier != 1.0) {
+            cleaned.pop_back();
+        }
+    }
+    char* end = nullptr;
+    const double value = cleaned.empty() ? -1.0 : std::strtod(cleaned.c_str(), &end);
+    if (cleaned.empty() || end != cleaned.c_str() + cleaned.size() || !(value >= 0.0)) {
+        return fail<std::uint64_t>(ErrorCode::ParseError, "'{}' is not a size (try 200G)", text);
+    }
+    return static_cast<std::uint64_t>(value * multiplier);
+}
+
+/// parseDuration, plus days ("30d"): retention is naturally counted in days.
+Result<double> parseRetention(std::string_view text) {
+    if (text.size() > 1 && text.back() == 'd') {
+        char* end = nullptr;
+        const std::string number(text.substr(0, text.size() - 1));
+        const double days = std::strtod(number.c_str(), &end);
+        if (end == number.c_str() + number.size() && days >= 0.0) {
+            return days * 86400.0;
+        }
+    }
+    return toml_util::parseDuration(text);
+}
 
 Result<Command> commandFromString(std::string_view name) {
     if (name == "sweep") {
@@ -19,6 +70,9 @@ Result<Command> commandFromString(std::string_view name) {
     }
     if (name == "serve") {
         return Command::Serve;
+    }
+    if (name == "watch") {
+        return Command::Watch;
     }
     if (name == "replay") {
         return Command::Replay;
@@ -286,6 +340,56 @@ Result<Options> parseArguments(int argc, char** argv) {
                 return std::unexpected(value.error());
             }
             options.token = *value;
+        } else if (argument == "--record-dir") {
+            auto value = stringValue();
+            if (!value) {
+                return std::unexpected(value.error());
+            }
+            options.recordDir = *value;
+        } else if (argument == "--record-rotate") {
+            auto value = durationValue();
+            if (!value) {
+                return std::unexpected(value.error());
+            }
+            options.recordRotateSeconds = *value;
+        } else if (argument == "--record-keep") {
+            auto value = stringValue();
+            if (!value) {
+                return std::unexpected(value.error());
+            }
+            auto bytes = parseByteSize(*value);
+            if (!bytes) {
+                return std::unexpected(bytes.error());
+            }
+            options.recordKeepBytes = *bytes;
+        } else if (argument == "--record-keep-age") {
+            auto text = stringValue();
+            if (!text) {
+                return std::unexpected(text.error());
+            }
+            auto value = parseRetention(*text);
+            if (!value) {
+                return std::unexpected(value.error());
+            }
+            options.recordKeepSeconds = *value;
+        } else if (argument == "--record-bins") {
+            auto value = intValue();
+            if (!value) {
+                return std::unexpected(value.error());
+            }
+            options.recordBins = static_cast<std::uint32_t>(std::clamp<std::int64_t>(*value, 256, 1 << 20));
+        } else if (argument == "--state-file") {
+            auto value = stringValue();
+            if (!value) {
+                return std::unexpected(value.error());
+            }
+            options.stateFile = *value;
+        } else if (argument == "--no-state") {
+            options.noState = true;
+        } else if (argument == "--autostart") {
+            options.autostart = true;
+        } else if (argument == "--allow-no-token") {
+            options.allowNoToken = true;
         } else if (argument == "--from") {
             auto value = durationValue();
             if (!value) {
@@ -331,7 +435,9 @@ COMMANDS
   sweep      Sweep and write CSV. The throughput and correctness harness.
   calibrate  Learn the receiver's floor and spurs. Disconnect the antenna first.
   record     Capture to a .sweeps session file, no GUI.
-  serve      Run the engine and expose the remote protocol. Not available yet.
+  serve      Run the radio here and serve the spectrum to a remote Sweep++.
+  watch      Connect to a serving node and print each pass it sends:
+             sweeppp-cli watch [token@]host[:port] [--duration 30]
   replay     Play back a .sweeps file.
   info       Describe devices and FFT backends, or a .sweeps file.
   extract    Cut a time+frequency range out of a .sweeps file.
@@ -376,10 +482,23 @@ OUTPUT
   -o, --output <path>      CSV or .sweeps destination; '-' means stdout
   -i, --input <path>       source .sweeps file for replay/info/extract
 
-SERVE (accepted, unused until serve exists)
-  --listen <address>       default 127.0.0.1 -- exposing the node is deliberate
+SERVE
+  --listen <address>       default 127.0.0.1 -- exposing the node is deliberate;
+                           0.0.0.0 for every interface, or a VPN address
   --port <n>               default 7332
   --token <secret>         required for any non-loopback listener
+  --allow-no-token         listen beyond loopback without one anyway
+  --record-dir <dir>       record every run there as .sweeps files
+  --record-rotate <time>   start a new file this often (default: 1h; 0 = never)
+  --record-bins <n>        bins per recorded line (default: 8192)
+  --record-keep <size>     delete the oldest recordings once they add up to
+                           more than this, e.g. 200G (default: keep all)
+  --record-keep-age <time> ... or once they are older than this, e.g. 30d
+  --state-file <file>      where the last run is kept (default: config folder)
+  --no-state               keep no run between restarts
+  --autostart              start sweeping at launch, without waiting for a client
+  With --start/--stop (and the ANALYSIS options) the node starts on that range;
+  otherwise it resumes its kept run, or sweeps the radio's whole range.
 
 EXTRACT
   --from <time>            offset from session start
@@ -399,6 +518,10 @@ EXAMPLES
   # Learn a bladeRF's floor and spurs with no antenna, then sweep through them
   sweeppp-cli calibrate --device bladerf --start 2300M --stop 3400M --sample-rate 61.44M
   sweeppp-cli sweep --device bladerf --start 2300M --stop 3400M --flatten --spur-mask
+
+  # A field node: HackRF, reachable over Tailscale, recording everything
+  sweeppp-cli serve --device hackrf --listen 0.0.0.0 --token s3cret \
+      --record-dir ~/sweeps --autostart --start 70M --stop 6G --rbw 100k
 
   # What is available in this build?
   sweeppp-cli info)");

@@ -38,6 +38,8 @@ constexpr std::string_view kSampleRateKey = "sample_rate";
 AppState::AppState() = default;
 
 AppState::~AppState() {
+    // A field node keeps sweeping after this window closes.
+    releaseRemote();
     stop();
 
     // The radio goes before the plugin that handed it out.
@@ -86,6 +88,7 @@ void AppState::clearError() {
 
 Status AppState::initialise() {
     registerBuiltinSdrDevices();
+    remote::registerRemoteDriver();
 
     if (auto ensured = Paths::instance().ensureConfigTree(); !ensured) {
         logWarn("app", "{}", ensured.error().describe());
@@ -286,6 +289,7 @@ void AppState::startDeviceWorker(DeviceStartup startup) {
     // BladeRF that is where it stops. Adopting the new one first and closing
     // the old one after reads better and is exactly backwards.
     if (!startup.driver.empty() && m_device) {
+        releaseRemote();
         stop();
         closeDevice();
     }
@@ -341,6 +345,14 @@ void AppState::pollDeviceStartup() {
     if (result.device) {
         adoptDevice(std::move(result.device));
         clearError();
+
+        // A node that is already running keeps its run: the settings it is
+        // using are the ones that matter, and the ones saved here last time
+        // would restart it on a whim. adoptDevice has shown its run instead.
+        remote::RemoteDevice* node = remoteDevice();
+        if (node != nullptr && node->nodeRunning()) {
+            m_startupProfile.reset();
+        }
 
         if (m_startupProfile) {
             for (const auto& [key, value] : m_startupProfile->deviceParameters) {
@@ -717,6 +729,7 @@ void AppState::beginRefreshDevices() {
 }
 
 void AppState::adoptDevice(std::unique_ptr<ISdrDevice> device) {
+    releaseRemote();
     stop();
     closeDevice();
     m_device = std::move(device);
@@ -742,6 +755,19 @@ void AppState::adoptDevice(std::unique_ptr<ISdrDevice> device) {
         m_sweepPlan.sampleRate = *fastest;
     }
 
+    // A node already sweeping is shown as it is, not reset to its full range:
+    // pressing Start then joins that run rather than replacing it.
+    if (remote::RemoteDevice* node = remoteDevice()) {
+        node->setFrameSink(&m_displayBus);
+        if (const std::optional<Profile> running = node->nodeProfile();
+            running && node->nodeRunning()) {
+            m_sweeping = running->sweeping;
+            m_sweepPlan = running->sweepPlan;
+            m_pipelineConfig = running->pipeline;
+            m_correctionSettings = running->corrections;
+        }
+    }
+
     m_events.publish(DeviceOpenedEvent{.monotonicNs = monotonicNs(),
                                        .deviceId = info.id,
                                        .label = info.label,
@@ -750,10 +776,103 @@ void AppState::adoptDevice(std::unique_ptr<ISdrDevice> device) {
     loadCalibration();
 }
 
+void AppState::releaseRemote() {
+    if (remote::RemoteDevice* node = remoteDevice()) {
+        node->detach();
+    }
+}
+
+namespace {
+
+/// Whether a run the node is already doing is the one this application would
+/// ask for -- in which case Start attaches to it instead of restarting it,
+/// and the node's recording carries on in the same file.
+[[nodiscard]] bool sameRun(const Profile& node, const Profile& wanted) {
+    if (node.sweeping != wanted.sweeping) {
+        return false;
+    }
+    const auto close = [](double a, double b) { return std::abs(a - b) <= 1.0; };
+    if (!wanted.sweeping) {
+        return node.pipeline.fftSize == wanted.pipeline.fftSize &&
+               node.pipeline.averageCount == wanted.pipeline.averageCount;
+    }
+    const SweepPlan& a = node.sweepPlan;
+    const SweepPlan& b = wanted.sweepPlan;
+    if (a.segments.size() != b.segments.size() || !close(a.sampleRate, b.sampleRate) ||
+        !close(a.rbwHz, b.rbwHz) || a.averageCount != b.averageCount) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.segments.size(); ++i) {
+        if (!close(a.segments[i].startHz, b.segments[i].startHz) ||
+            !close(a.segments[i].stopHz, b.segments[i].stopHz)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+Status AppState::startRemote(remote::RemoteDevice& node) {
+    m_telemetry.reset();
+    m_traces.clear();
+
+    // Planned here as well as on the node, for the panel's sake: the schedule,
+    // the FFT size and the predicted pass time all come from the local engine.
+    // It is configured, never started.
+    if (m_sweeping) {
+        if (auto configured = m_sweepEngine->configure(m_sweepPlan, *m_backend, node);
+            !configured) {
+            setError(configured.error().describe());
+            return configured;
+        }
+        m_pipelineConfig.fftSize = m_sweepEngine->schedule().fftSize;
+        adoptEffectivePlan();
+    }
+
+    const Profile wanted = currentProfile("remote", PluginState::Omit);
+    node.setFrameSink(&m_displayBus);
+
+    const std::optional<Profile> running = node.nodeProfile();
+    Status sent = node.nodeRunning() && running && sameRun(*running, wanted) ? node.attach()
+                                                                              : node.run(wanted);
+    if (!sent) {
+        setError(sent.error().describe());
+        return sent;
+    }
+
+    // The desktop keeps its own copy of what it was shown, exactly as with a
+    // local radio; the node keeps the full-resolution one.
+    if (auto session = beginSession(); !session) {
+        logWarn("app", "session not being retained: {}", session.error().describe());
+    }
+    m_hasUnsavedSession = true;
+    clearError();
+    return ok();
+}
+
+void AppState::pollRemote() {
+    remote::RemoteDevice* node = remoteDevice();
+    if (node == nullptr) {
+        return;
+    }
+    const std::uint64_t now = monotonicNs();
+    for (auto& [level, message] : node->takeNotices()) {
+        if (level == "error") {
+            m_toasts.error(std::move(message), now);
+        } else if (level == "warning") {
+            m_toasts.warning(std::move(message), now);
+        } else {
+            m_toasts.info(std::move(message), now);
+        }
+    }
+}
+
 void AppState::closeDevice() {
     if (!m_device) {
         return;
     }
+    releaseRemote();
     m_events.publish(DeviceClosedEvent{.monotonicNs = monotonicNs(),
                                        .deviceId = m_device->info().id,
                                        .reason = "closed by operator"});
@@ -763,6 +882,10 @@ void AppState::closeDevice() {
 
 Status AppState::applyPipelineConfig(const PipelineConfig& config) {
     m_pipelineConfig = config;
+    // The node's pipeline is reconfigured by sending it the run again.
+    if (remoteDevice() != nullptr) {
+        return running() ? restart() : ok();
+    }
     if (!m_pipeline) {
         return ok();
     }
@@ -1039,6 +1162,9 @@ Status AppState::start() {
     if (running()) {
         return ok();
     }
+    if (remote::RemoteDevice* node = remoteDevice()) {
+        return startRemote(*node);
+    }
 
     m_telemetry.reset();
     m_traces.clear();
@@ -1149,6 +1275,12 @@ void AppState::stop() {
     abortLearning();
     endAutoSpurs();
 
+    // Only an explicit Stop reaches a node still active here; every path that
+    // merely lets go of it has detached first. See releaseRemote.
+    if (remote::RemoteDevice* node = remoteDevice(); node != nullptr && node->active()) {
+        node->stopRun();
+    }
+
     if (m_sweepEngine) {
         m_sweepEngine->stop();
     }
@@ -1171,6 +1303,9 @@ void AppState::stop() {
 }
 
 bool AppState::running() const noexcept {
+    if (const remote::RemoteDevice* node = remoteDevice()) {
+        return node->active();
+    }
     return m_pipeline && m_pipeline->running();
 }
 
@@ -1390,6 +1525,7 @@ void AppState::onFrame(const SpectrumFramePtr& frame) noexcept {
 }
 
 void AppState::pumpFrames() {
+    pollRemote();
     advanceLearning();
     updateAutoSpurs();
 
@@ -1539,6 +1675,16 @@ void AppState::setCorrectionSettings(const CorrectionSettings& settings) {
     const bool dcRemovalWas = m_correctionSettings.dcRemoval;
     const bool autoSpursWere = m_correctionSettings.autoSpurs;
     m_correctionSettings = settings;
+
+    // The node applies its own calibration; it takes the switches with the run.
+    if (remoteDevice() != nullptr) {
+        if (running()) {
+            if (auto restarted = restart(); !restarted) {
+                logWarn("app", "{}", restarted.error().describe());
+            }
+        }
+        return;
+    }
     pushCorrectionSettings();
 
     // DC removal is part of the context a floor was learned in.
@@ -1625,6 +1771,11 @@ void AppState::refreshFloorStaleness() {
 }
 
 Status AppState::startLearning() {
+    if (remoteDevice() != nullptr) {
+        return fail(ErrorCode::Unsupported,
+                    "a node learns its own receiver: run `sweeppp-cli calibrate` on it with the "
+                    "antenna disconnected, then turn on Flatten and Spur mask here");
+    }
     if (!running() || !m_device) {
         return fail(ErrorCode::Unavailable, "start acquisition before learning");
     }

@@ -11,6 +11,8 @@
 #include "sweeppp/ui/ViewSettings.hpp"
 
 #include <filesystem>
+#include <string_view>
+#include <toml++/toml.hpp>
 #include <string>
 #include <vector>
 
@@ -61,6 +63,17 @@ struct Profile {
     std::vector<std::pair<std::string, SdrValue>> pluginValues;
 
     [[nodiscard]] static Result<Profile> load(const std::filesystem::path& path);
+
+    /// The same parse as `load`, from a table already in hand -- what the
+    /// remote protocol carries a run configuration as, so a server and a
+    /// desktop agree on what a profile is by sharing the one definition.
+    /// `origin` names where the table came from in any warning.
+    [[nodiscard]] static Result<Profile> fromTable(const ::toml::table& table,
+                                                   std::string_view fallbackName,
+                                                   std::string_view origin);
+
+    /// The table `save` writes.
+    [[nodiscard]] ::toml::table toTable() const;
     [[nodiscard]] Status save(const std::filesystem::path& path) const;
 
     /// The profile flattened to the dotted keys it is saved under --

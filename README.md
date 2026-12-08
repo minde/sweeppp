@@ -160,6 +160,7 @@ off in **Menu → Plugins**, and install plugins from other people. See
 | [Supported devices](docs/devices.md)                                    | What each radio can do and how to set it up                               |
 | [Plugins](docs/plugins.md)                                              | The bundled plugins, your own band plans and channels, installing plugins |
 | [Command line](docs/cli.md)                                             | `sweeppp-cli` and `sweeps`, for scripts and headless use                  |
+| [Remote scanning](docs/remote.md)                                       | A field node next to the radio, viewed over a slow link (this fork)       |
 | [`.sweeps` files](docs/sweeps-files.md)                                 | Reading and writing recordings from other programs                        |
 | [Building from source](docs/build.md)                                   | Requirements, presets, options and tests                                  |
 | [Architecture](docs/architecture.md)                                    | How the code is organised and how data flows through it                   |

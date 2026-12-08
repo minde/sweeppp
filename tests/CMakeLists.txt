@@ -14,6 +14,7 @@ set(SWEEPPP_TEST_SOURCES
     test_plugin.cpp
     test_session.cpp
     test_profile.cpp
+    test_remote.cpp
     test_sweep.cpp
     test_theme.cpp
     test_toast.cpp

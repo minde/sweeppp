@@ -8,6 +8,9 @@ Sweep++ comes with three command-line programs besides the GUI:
 - [`sweeppp-server`](#sweeppp-server) is a placeholder that doesn't do anything
   yet.
 
+`sweeppp-cli serve` and `sweeppp-cli watch` run and check a remote node; they
+are documented in [Remote scanning](remote.md).
+
 When built from source they're in `build/<preset>/dist/`. The `.deb` package
 installs them to `/usr/bin`.
 
@@ -42,7 +45,8 @@ sweeppp-cli <command> [options]
 | [`replay`](#replay)   | Play a `.sweeps` file back as CSV.                                       |
 | [`info`](#info)       | Describe this build (FFT engines, radios, plugins), or a `.sweeps` file. |
 | [`extract`](#extract) | Cut a time and frequency range out of a `.sweeps` file.                  |
-| `serve`               | **Not available yet.** Exits with an error.                              |
+| `serve`               | Run the radio here and serve the spectrum. See [Remote scanning](remote.md). |
+| `watch`               | Connect to a serving node and print each pass. See [Remote scanning](remote.md). |
 | `help`                | Print the usage.                                                         |
 | `version`             | Print the version and build details.                                     |
 
@@ -124,8 +128,8 @@ Options can be written as `--option value` or `--option=value`. A word with no
 |----------------------|--------------------------------------------------------------|----------------------------------------------------------------------|
 | `--config-dir <dir>` | [the config folder](user-guide.md#where-settings-are-stored) | Use this folder for settings, antennas, plugins and the log instead. |
 
-`--listen`, `--port` and `--token` are accepted but unused until `serve`
-exists.
+`--listen`, `--port`, `--token` and the other `serve` options are described in
+[Remote scanning](remote.md#10-command-reference).
 
 ### Radio settings
 

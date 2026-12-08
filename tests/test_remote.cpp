@@ -1,0 +1,286 @@
+// SPDX-FileCopyrightText: 2026 Sweep++ contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "ReferenceFft.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <doctest/doctest.h>
+#include <mutex>
+#include <sweeppp/core/Clock.hpp>
+#include <sweeppp/pipeline/FrameBus.hpp>
+#include <sweeppp/profile/Profile.hpp>
+#include <sweeppp/remote/RemoteDevice.hpp>
+#include <sweeppp/remote/RemoteProtocol.hpp>
+#include <sweeppp/remote/RemoteServer.hpp>
+#include <sweeppp/sdr/ISdrDevice.hpp>
+#include <thread>
+#include <unistd.h>
+
+using namespace sweeppp;
+using namespace sweeppp::remote;
+using namespace std::chrono_literals;
+
+TEST_CASE("remote: endpoints parse with and without port and token") {
+    auto plain = parseEndpoint("node.local");
+    REQUIRE(plain);
+    CHECK(plain->host == "node.local");
+    CHECK(plain->port == kDefaultPort);
+    CHECK(plain->token.empty());
+
+    auto full = parseEndpoint("tcp:s3cret@100.64.0.7:9000");
+    REQUIRE(full);
+    CHECK(full->host == "100.64.0.7");
+    CHECK(full->port == 9000);
+    CHECK(full->token == "s3cret");
+
+    auto v6 = parseEndpoint("[fd7a::1]:7400");
+    REQUIRE(v6);
+    CHECK(v6->host == "fd7a::1");
+    CHECK(v6->port == 7400);
+
+    CHECK_FALSE(parseEndpoint(""));
+    CHECK_FALSE(parseEndpoint("host:99999"));
+    CHECK_FALSE(parseEndpoint("host:http"));
+}
+
+TEST_CASE("remote: reduction keeps the peak of each group and skips unmeasured bins") {
+    SpectrumFrame frame;
+    frame.startHz = 100.0;
+    frame.binWidthHz = 1.0;
+    frame.binsDbfs = {-90, -80, -95, -90, kUnmeasuredDbfs, kUnmeasuredDbfs, -70, -99};
+
+    const Reduced reduced = reduce(frame, 4);
+    REQUIRE(reduced.levels.size() == 4);
+    CHECK(reduced.binWidthHz == doctest::Approx(2.0));
+    CHECK(reduced.startHz == doctest::Approx(100.0));
+    CHECK(reduced.levels[0] == doctest::Approx(-80.0F));
+    CHECK(reduced.levels[1] == doctest::Approx(-90.0F));
+    CHECK_FALSE(measured(reduced.levels[2]));
+    CHECK(reduced.levels[3] == doctest::Approx(-70.0F));
+
+    const Reduced cropped = reduce(frame, 0, 102.0, 104.0);
+    REQUIRE(cropped.levels.size() == 2);
+    CHECK(cropped.startHz == doctest::Approx(102.0));
+    CHECK(cropped.levels[0] == doctest::Approx(-95.0F));
+}
+
+TEST_CASE("remote: frames survive encoding, compressed or not, keyframe or patch") {
+    std::vector<float> levels;
+    for (int i = 0; i < 2000; ++i) {
+        levels.push_back(-100.0F + static_cast<float>(i % 7) + (i == 1234 ? 60.0F : 0.0F));
+    }
+    levels[10] = kUnmeasuredDbfs;
+
+    QuantisedFrame frame;
+    frame.configGeneration = 3;
+    frame.sequence = 42;
+    frame.sweepPass = 7;
+    frame.passComplete = true;
+    frame.startHz = 88e6;
+    frame.binWidthHz = 10e3;
+    frame.originDb = chooseOrigin(levels);
+    frame.gridBins = static_cast<std::uint32_t>(levels.size());
+    quantise(levels, frame.originDb, frame.levels);
+
+    for (const bool compress : {false, true}) {
+        auto decoded = decodeFrame(encodeFrame(frame, compress));
+        REQUIRE(decoded);
+        CHECK(decoded->levels == frame.levels);
+        CHECK(decoded->sequence == 42);
+        CHECK(decoded->passComplete);
+        CHECK(decoded->keyframe);
+        CHECK(decoded->startHz == doctest::Approx(88e6));
+    }
+
+    // Half a dB of quantisation, and the peak is not clipped.
+    CHECK(sweeps::dequantiseDb(frame.levels[1234], frame.originDb) ==
+          doctest::Approx(levels[1234]).epsilon(0.01));
+    CHECK_FALSE(sweeps::isMeasured(frame.levels[10]));
+
+    QuantisedFrame patch = frame;
+    patch.keyframe = false;
+    patch.patchOffset = 100;
+    patch.levels.assign(frame.levels.begin() + 100, frame.levels.begin() + 150);
+    auto decoded = decodeFrame(encodeFrame(patch, true));
+    REQUIRE(decoded);
+    CHECK_FALSE(decoded->keyframe);
+    CHECK(decoded->patchOffset == 100);
+    CHECK(decoded->levels.size() == 50);
+
+    // A patch that claims to reach past its grid is refused, not applied.
+    patch.patchOffset = 1990;
+    CHECK_FALSE(decodeFrame(encodeFrame(patch, false)));
+}
+
+TEST_CASE("remote: a profile round-trips through a table") {
+    Profile profile;
+    profile.name = "field";
+    profile.sweeping = true;
+    profile.sweepPlan.segments = {SweepSegment{.startHz = 430e6, .stopHz = 440e6}};
+    profile.sweepPlan.sampleRate = 10e6;
+    profile.pipeline.averageCount = 4;
+    profile.corrections.flatten = true;
+    profile.deviceParameters.emplace_back("lna_gain", SdrValue{std::int64_t{24}});
+
+    auto back = Profile::fromTable(profile.toTable(), "x", "test");
+    REQUIRE(back);
+    REQUIRE(back->sweepPlan.segments.size() == 1);
+    CHECK(back->sweepPlan.segments[0].startHz == doctest::Approx(430e6));
+    CHECK(back->sweepPlan.sampleRate == doctest::Approx(10e6));
+    CHECK(back->pipeline.averageCount == 4);
+    CHECK(back->corrections.flatten);
+    REQUIRE(back->deviceParameters.size() == 1);
+    CHECK(asInt(back->deviceParameters[0].second) == 24);
+}
+
+namespace {
+
+/// Collects frames from a bus for the end-to-end tests.
+class Collector final : public IFrameConsumer {
+public:
+    void onFrame(const SpectrumFramePtr& frame) noexcept override {
+        const std::lock_guard lock(m_mutex);
+        m_frames.push_back(frame);
+    }
+    [[nodiscard]] std::string_view consumerName() const noexcept override { return "collector"; }
+
+    [[nodiscard]] SpectrumFramePtr waitForPass(std::chrono::milliseconds timeout,
+                                               double startNearHz = 0.0) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (std::chrono::steady_clock::now() < deadline) {
+            {
+                const std::lock_guard lock(m_mutex);
+                for (auto it = m_frames.rbegin(); it != m_frames.rend(); ++it) {
+                    if ((*it)->passComplete &&
+                        (startNearHz == 0.0 || std::abs((*it)->startHz - startNearHz) < 5e6)) {
+                        return *it;
+                    }
+                }
+            }
+            std::this_thread::sleep_for(20ms);
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] std::size_t count() {
+        const std::lock_guard lock(m_mutex);
+        return m_frames.size();
+    }
+
+private:
+    std::mutex m_mutex;
+    std::vector<SpectrumFramePtr> m_frames;
+};
+
+/// A server on loopback running the synthetic radio, served from a thread.
+class TestNode {
+public:
+    explicit TestNode(std::uint16_t port) {
+        ServerOptions options;
+        options.port = port;
+        options.token = "s3cret";
+        options.deviceSpecifier = "synthetic";
+        options.fftBackend = "reference";
+        options.autostart = true;
+        Profile run;
+        run.sweeping = true;
+        run.sweepPlan.segments = {SweepSegment{.startHz = 88e6, .stopHz = 108e6}};
+        run.sweepPlan.sampleRate = 20e6;
+        run.sweepPlan.rbwHz = 50e3;
+        options.initialRun = run;
+        m_server = std::make_unique<Server>(std::move(options));
+        m_opened = m_server->open();
+        if (m_opened) {
+            m_thread = std::thread([this] { m_server->run(m_stop); });
+        }
+    }
+    ~TestNode() {
+        m_stop.store(true);
+        if (m_thread.joinable()) {
+            m_thread.join();
+        }
+    }
+    TestNode(const TestNode&) = delete;
+    TestNode& operator=(const TestNode&) = delete;
+
+    [[nodiscard]] const Status& opened() const noexcept { return m_opened; }
+    [[nodiscard]] Server& server() noexcept { return *m_server; }
+
+private:
+    std::unique_ptr<Server> m_server;
+    Status m_opened;
+    std::atomic<bool> m_stop{false};
+    std::thread m_thread;
+};
+
+std::uint16_t testPort() {
+    // Distinct per process, so parallel test runs do not collide.
+    return static_cast<std::uint16_t>(30000 + (::getpid() % 20000));
+}
+
+} // namespace
+
+TEST_CASE("remote: a node streams its sweep to a client, end to end") {
+    registerReferenceFftBackend();
+    registerBuiltinSdrDevices();
+
+    const std::uint16_t port = testPort();
+    TestNode node(port);
+    REQUIRE_MESSAGE(node.opened(), node.opened().error().describe());
+    CHECK(node.server().running());
+
+    SUBCASE("a wrong token is refused at open") {
+        auto refused = RemoteDevice::connect(std::format("wrong@127.0.0.1:{}", port));
+        REQUIRE_FALSE(refused);
+        CHECK(refused.error().code() == ErrorCode::PermissionDenied);
+    }
+
+    SUBCASE("frames arrive, describe the node's range, and follow a new run") {
+        auto device = RemoteDevice::connect(std::format("s3cret@127.0.0.1:{}", port));
+        REQUIRE_MESSAGE(device, device.error().describe());
+        CHECK((*device)->info().driver == "remote");
+        CHECK((*device)->info().maxFrequencyHz > 1e9);
+        CHECK_FALSE((*device)->parameters().empty());
+        CHECK((*device)->nodeRunning());
+
+        FrameBus bus;
+        Collector collector;
+        bus.subscribe(&collector);
+        (*device)->setFrameSink(&bus);
+        (*device)->setParameter("link_max_fps", SdrValue{20.0}).value();
+        REQUIRE((*device)->attach());
+
+        const SpectrumFramePtr pass = collector.waitForPass(8s, 88e6);
+        REQUIRE(pass != nullptr);
+        CHECK(pass->startHz == doctest::Approx(88e6).epsilon(0.02));
+        CHECK(pass->stopHz() == doctest::Approx(108e6).epsilon(0.02));
+        CHECK(pass->binCount() <= 4096);
+        const auto measuredBins = std::ranges::count_if(pass->binsDbfs, measured);
+        // The suite's reference DFT is too slow to cover every step of a fast
+        // synthetic sweep, so coverage here is partial by design; what is
+        // checked is that measured levels made it across the link.
+        CHECK(measuredBins > 0);
+
+        // A new run moves the node, and the stream with it.
+        Profile run;
+        run.sweeping = true;
+        run.sweepPlan.segments = {SweepSegment{.startHz = 400e6, .stopHz = 450e6}};
+        run.sweepPlan.sampleRate = 20e6;
+        REQUIRE((*device)->run(run));
+        const SpectrumFramePtr moved = collector.waitForPass(8s, 400e6);
+        REQUIRE(moved != nullptr);
+        CHECK(moved->startHz == doctest::Approx(400e6).epsilon(0.02));
+
+        // Detaching leaves the node sweeping.
+        (*device)->detach();
+        std::this_thread::sleep_for(200ms);
+        CHECK(node.server().running());
+
+        (*device)->stopRun();
+        std::this_thread::sleep_for(300ms);
+        CHECK_FALSE(node.server().running());
+        (*device)->setFrameSink(nullptr);
+    }
+}

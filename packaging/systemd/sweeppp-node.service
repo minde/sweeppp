@@ -1,0 +1,42 @@
+# Sweep++ remote node: runs the radio on this machine and serves the spectrum
+# to a Sweep++ desktop elsewhere. See docs/remote.md.
+#
+# Install:
+#   sudo cp packaging/systemd/sweeppp-node.service /etc/systemd/system/
+#   sudo cp packaging/systemd/sweeppp-node.env /etc/default/sweeppp-node
+#   sudoedit /etc/default/sweeppp-node        # token, paths, range
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now sweeppp-node
+#   journalctl -u sweeppp-node -f
+
+[Unit]
+Description=Sweep++ remote node
+Documentation=https://github.com/minde/sweeppp/blob/feat/remote/docs/remote.md
+# Waits for the network so a VPN address given to --listen exists; the node
+# itself would only fail to bind and be restarted.
+Wants=network-online.target
+After=network-online.target tailscaled.service
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/default/sweeppp-node
+# The account the node runs as -- edit to the user that built Sweep++ (systemd
+# does not expand variables here). It must be able to open the radio: on
+# Debian/Ubuntu the HackRF udev rule grants that to the `plugdev` group.
+User=sweeppp
+SupplementaryGroups=plugdev
+ExecStart=/bin/sh -c 'exec "$SWEEPPP_CLI" serve \
+    --device "$SWEEPPP_DEVICE" \
+    --listen "$SWEEPPP_LISTEN" --port "$SWEEPPP_PORT" --token "$SWEEPPP_TOKEN" \
+    --record-dir "$SWEEPPP_RECORD_DIR" --autostart $SWEEPPP_EXTRA_ARGS'
+# SIGINT is what the node treats as "stop cleanly": it closes the recording
+# with its index, so the file opens instantly instead of being rebuilt by scan.
+KillSignal=SIGINT
+TimeoutStopSec=30
+# A radio unplugged and replugged, a USB hiccup, a crash: come back and carry
+# on with the kept run.
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

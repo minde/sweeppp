@@ -21,6 +21,7 @@
 #include <sweeppp/pipeline/FrameBus.hpp>
 #include <sweeppp/pipeline/Pipeline.hpp>
 #include <sweeppp/profile/Profile.hpp>
+#include <sweeppp/remote/RemoteDevice.hpp>
 #include <sweeppp/rf/Antenna.hpp>
 #include <sweeppp/rf/AntennaAssignments.hpp>
 #include <sweeppp/rf/IRfPath.hpp>
@@ -85,6 +86,17 @@ public:
 
     void closeDevice();
     [[nodiscard]] ISdrDevice* device() const noexcept { return m_device.get(); }
+
+    /// The open device when it is a Sweep++ node rather than a local radio.
+    ///
+    /// A node runs the sweep itself and sends finished frames, so the local
+    /// pipeline and sweep engine stand idle while one is open: run control is
+    /// forwarded to it, and its frames are published straight onto the display
+    /// bus. The engine is still configured, never started, so the Analysis
+    /// panel can show the schedule the node will run.
+    [[nodiscard]] remote::RemoteDevice* remoteDevice() const noexcept {
+        return dynamic_cast<remote::RemoteDevice*>(m_device.get());
+    }
 
     // ---- startup ---------------------------------------------------------
     //
@@ -697,6 +709,17 @@ private:
     /// and this is what it hands back to, so a radio restored from a profile
     /// and one picked from the list end up in the same state.
     void adoptDevice(std::unique_ptr<ISdrDevice> device);
+
+    /// Stops this application streaming from a node without stopping the
+    /// node. Called on every path that lets go of a device -- closing,
+    /// switching, quitting -- so only an explicit Stop stops a field node.
+    void releaseRemote();
+
+    /// Starts, or attaches to, the node's run. The remote half of start().
+    [[nodiscard]] Status startRemote(remote::RemoteDevice& node);
+
+    /// Toasts what the node said since the last frame.
+    void pollRemote();
 
     struct DeviceStartup {
         /// The radio being opened, empty when this is only a bus probe.
