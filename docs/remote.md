@@ -328,11 +328,14 @@ The settings in `/etc/default/sweeppp-node`:
 
 - If `SWEEPPP_EXTRA_ARGS` contains `--start`/`--stop`, the node sweeps that
   range at every boot.
+- To watch several bands and skip what lies between them, give `--range` once
+  per band instead:
+  `--range 850M-940M --range 2.0G-2.5G --range 5.0G-5.4G`.
 - If not, it resumes the run the desktop last gave it, which it keeps in
   `~/.config/sweeppp/remote-server.toml`.
 
-Leave out `--start`/`--stop` if you want changes made from the desktop to
-survive a reboot.
+Leave out `--start`/`--stop` and `--range` if you want changes made from the
+desktop to survive a reboot.
 
 ### 5.6 Connect from the desktop
 
@@ -558,7 +561,7 @@ sweeppp-cli serve [options]
 | `--max-viewers <n>` | `8` | Read-only clients served at once; a further one is refused. `0` takes none. |
 | `--autostart` | off | Start sweeping at launch instead of waiting for a client. |
 | `--watchdog <time>` | `20s` | Reopen the radio after this long without samples; `0` turns it off. If reopening keeps failing, exit with status 3. |
-| `--start`, `--stop`, `--rbw`, `--sample-rate`, `--average`, `--window`, `--fft-size`, `-p key=value`, `--no-dc-removal`, `--flatten`, `--spur-mask` | | The run to start with (same meaning as for `sweep`). With `--start`/`--stop` this overrides the kept run. |
+| `--start`, `--stop`, `--range`, `--rbw`, `--sample-rate`, `--average`, `--window`, `--fft-size`, `-p key=value`, `--no-dc-removal`, `--flatten`, `--spur-mask` | | The run to start with (same meaning as for `sweep`). With `--start`/`--stop` or `--range` this overrides the kept run. `--range` can be repeated for several ranges. |
 | `--fft-backend <name>` | best available | `fftw`, `pocketfft`, ... |
 | `--record-dir <dir>` | none | Record every run there as `.sweeps` files. |
 | `--record-rotate <time>` | `1h` | Start a new file this often; `0` means never. |

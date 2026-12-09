@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <optional>
 #include <print>
 #include <string_view>
 #include <sweeppp/core/Toml.hpp>
@@ -59,6 +60,42 @@ Result<double> parseRetention(std::string_view text) {
         }
     }
     return toml_util::parseDuration(text);
+}
+
+/// "850M-940M": two frequencies and a separator, which may also be ":" or
+/// "..". For --range.
+Result<Options::Range> parseRange(std::string_view text) {
+    const auto bothSides = [&](std::size_t at, std::size_t width) -> std::optional<Options::Range> {
+        const auto start = toml_util::parseFrequency(text.substr(0, at));
+        const auto stop = toml_util::parseFrequency(text.substr(at + width));
+        if (!start || !stop) {
+            return std::nullopt;
+        }
+        return Options::Range{.startHz = *start, .stopHz = *stop};
+    };
+
+    std::optional<Options::Range> range;
+    if (const std::size_t dots = text.find(".."); dots != std::string_view::npos) {
+        range = bothSides(dots, 2);
+    } else if (const std::size_t colon = text.find(':'); colon != std::string_view::npos) {
+        range = bothSides(colon, 1);
+    } else {
+        // Not the sign of an exponent, as in "2.4e9-2.5e9" or "1e-3".
+        for (std::size_t i = 1; i < text.size() && !range; ++i) {
+            if (text[i] == '-' && text[i - 1] != 'e' && text[i - 1] != 'E') {
+                range = bothSides(i, 1);
+            }
+        }
+    }
+    if (!range) {
+        return fail<Options::Range>(ErrorCode::ParseError,
+                                    "'{}' is not a range (try --range 850M-940M)", text);
+    }
+    if (!(range->startHz > 0.0) || !(range->stopHz > range->startHz)) {
+        return fail<Options::Range>(ErrorCode::InvalidArgument,
+                                    "--range {}: the stop must be above the start", text);
+    }
+    return *range;
 }
 
 Result<Command> commandFromString(std::string_view name) {
@@ -289,6 +326,16 @@ Result<Options> parseArguments(int argc, char** argv) {
                 return std::unexpected(value.error());
             }
             options.stopHz = *value;
+        } else if (argument == "--range") {
+            auto text = stringValue();
+            if (!text) {
+                return std::unexpected(text.error());
+            }
+            auto range = parseRange(*text);
+            if (!range) {
+                return std::unexpected(range.error());
+            }
+            options.ranges.push_back(*range);
         } else if (argument == "--rbw") {
             auto value = frequencyValue();
             if (!value) {
@@ -443,6 +490,28 @@ Result<Options> parseArguments(int argc, char** argv) {
         }
     }
 
+    // One list of ranges, however they were given.
+    if (!options.ranges.empty()) {
+        if (options.startHz != 0.0 || options.stopHz != 0.0) {
+            return fail<Options>(ErrorCode::InvalidArgument,
+                                 "give --range or --start/--stop, not both");
+        }
+        if (options.command == Command::Record) {
+            return fail<Options>(ErrorCode::InvalidArgument,
+                                 "record stays on one frequency (--center) and takes no --range");
+        }
+        if (options.ranges.size() == 1) {
+            // So a command that takes one range can be given it either way.
+            options.startHz = options.ranges.front().startHz;
+            options.stopHz = options.ranges.front().stopHz;
+        } else if (options.command == Command::Extract) {
+            return fail<Options>(ErrorCode::InvalidArgument,
+                                 "extract cuts out one range: give --range once");
+        }
+    } else if (options.startHz > 0.0 && options.stopHz > options.startHz) {
+        options.ranges.push_back({.startHz = options.startHz, .stopHz = options.stopHz});
+    }
+
     return options;
 }
 
@@ -482,6 +551,9 @@ SOURCE
 SWEEP
   --start <freq>           sweep start; with --stop, sweeps instead of fixed-tune
   --stop <freq>            sweep stop
+  --range <from>-<to>      a range to sweep, e.g. 850M-940M. Repeat it to sweep
+                           several in one pass; the gaps between them are
+                           skipped. Use it in place of --start/--stop
   --rbw <freq>             target resolution bandwidth; sets FFT size
 
 ANALYSIS
@@ -529,8 +601,8 @@ SERVE
   --watchdog <time>        reopen the radio after this long without samples
                            (default: 20s; 0 = off). If that keeps failing the
                            node exits with status 3, for systemd to restart it
-  With --start/--stop (and the ANALYSIS options) the node starts on that range;
-  otherwise it resumes its kept run, or sweeps the radio's whole range.
+  With --start/--stop or --range (and the ANALYSIS options) the node starts on
+  that; otherwise it resumes its kept run, or sweeps the radio's whole range.
 
 EXTRACT
   --from <time>            offset from session start
@@ -554,6 +626,10 @@ EXAMPLES
   # A field node: HackRF, reachable over Tailscale, recording everything
   sweeppp-cli serve --device hackrf --listen 0.0.0.0 --token s3cret \
       --record-dir ~/sweeps --autostart --start 70M --stop 6G --rbw 100k
+
+  # A node watching three bands and nothing in between
+  sweeppp-cli serve --device hackrf --autostart \
+      --range 850M-940M --range 2.0G-2.5G --range 5.0G-5.4G
 
   # What is available in this build?
   sweeppp-cli info)");
