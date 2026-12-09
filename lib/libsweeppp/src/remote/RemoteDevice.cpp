@@ -993,8 +993,8 @@ void RemoteDevice::linkLoop(std::stop_token stop) {
             }
             logInfo("remote", "link to {} lost: {}", m_endpoint.host, why);
             if (!refused) {
-                pushNotice("warning", std::format("link to {} lost: {}; reconnecting",
-                                                  m_endpoint.host, why));
+                pushNotice("warning",
+                           std::format("link to {} lost: {}; reconnecting", m_endpoint.host, why));
             }
             m_connected.store(false);
             m_downBytesPerSec.store(0.0);

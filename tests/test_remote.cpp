@@ -210,7 +210,14 @@ TEST_CASE("remote: a node streams its sweep to a client, end to end") {
     registerBuiltinSdrDevices();
 
     const std::uint16_t port = testPort();
-    TestNode node(port);
+    // A few milliseconds at each step. With none, a pass takes 3 ms, and a
+    // machine short of CPU (a sanitizer build on a shared runner) keeps up by
+    // skipping the same later steps of every pass: part of the range is then
+    // never measured, however long the test waits, and the checks below on
+    // what is measured have nothing to look at.
+    remote::ServerOptions options = TestNode::defaults(port);
+    options.initialRun->sweepPlan.dwellSeconds = 0.005;
+    TestNode node(std::move(options));
     REQUIRE_MESSAGE(node.opened(), node.opened().error().describe());
     CHECK(node.server().running());
 
@@ -261,27 +268,62 @@ TEST_CASE("remote: a node streams its sweep to a client, end to end") {
         // own bins for that window. The published grid stays the same size.
         (*device)->setParameter("link_max_bins", SdrValue{std::int64_t{128}}).value();
         std::this_thread::sleep_for(1s);
-        const SpectrumFramePtr coarse = collector.waitForPass(8s, 88e6);
-        REQUIRE(coarse != nullptr);
-        const auto distinctNeighbours = [](const SpectrumFramePtr& f, double lowHz, double highHz) {
+        // Counted over as many passes as it takes for every bin of the window
+        // to have been measured once, not in one pass: on a starved machine (a
+        // sanitizer build on a shared runner) the pipeline skips steps to keep
+        // up, a single pass has holes in it, and two passes with holes cannot
+        // be compared.
+        std::size_t gridBins = 0;
+        const auto detailIn = [&](double lowHz, double highHz) {
+            std::vector<float> seen;
+            double startHz = 0.0;
+            double binWidthHz = 0.0;
+            collector.clear();
+            (void)waitUntil(40s, [&] {
+                const SpectrumFramePtr pass = collector.waitForPass(8s, 88e6);
+                collector.clear();
+                if (pass == nullptr) {
+                    return false;
+                }
+                if (seen.size() != pass->binsDbfs.size()) {
+                    seen.assign(pass->binsDbfs.size(), kUnmeasuredDbfs);
+                    startHz = pass->startHz;
+                    binWidthHz = pass->binWidthHz;
+                }
+                bool complete = true;
+                for (std::size_t i = 0; i < seen.size(); ++i) {
+                    if (measured(pass->binsDbfs[i])) {
+                        seen[i] = pass->binsDbfs[i];
+                    }
+                    const double hz = startHz + binWidthHz * static_cast<double>(i);
+                    complete = complete && (hz < lowHz || hz >= highHz || measured(seen[i]));
+                }
+                return complete;
+            });
+            gridBins = seen.size();
             int distinct = 0;
-            for (std::size_t i = 1; i < f->binsDbfs.size(); ++i) {
-                const double hz = f->startHz + f->binWidthHz * static_cast<double>(i);
-                if (hz >= lowHz && hz < highHz && f->binsDbfs[i] != f->binsDbfs[i - 1]) {
+            for (std::size_t i = 1; i < seen.size(); ++i) {
+                const double hz = startHz + binWidthHz * static_cast<double>(i);
+                if (hz >= lowHz && hz < highHz && seen[i] != seen[i - 1]) {
                     ++distinct;
                 }
             }
             return distinct;
         };
-        const int before = distinctNeighbours(coarse, 96e6, 100e6);
-        (*device)->setView(96e6, 100e6);
+        // The window is at the bottom of the range because that is the part a
+        // starved pipeline still measures: short of CPU it keeps the first
+        // steps of each pass and skips the rest.
+        const double lowHz = 88.5e6;
+        const double highHz = 91.5e6;
+        const int before = detailIn(lowHz, highHz);
+        const std::size_t coarseBins = gridBins;
+        REQUIRE(before > 0);
+        (*device)->setView(lowHz, highHz);
         std::this_thread::sleep_for(1500ms);
-        const SpectrumFramePtr zoomed = collector.waitForPass(8s, 88e6);
-        REQUIRE(zoomed != nullptr);
-        CHECK(zoomed->binCount() == coarse->binCount());
-        const int after = distinctNeighbours(zoomed, 96e6, 100e6);
+        const int after = detailIn(lowHz, highHz);
         INFO("distinct neighbours in the window: before ", before, ", after ", after);
         CHECK(after > before * 2);
+        CHECK(gridBins == coarseBins);
         (*device)->setView(0.0, 0.0);
 
         // A new run moves the node, and the stream with it.
@@ -367,7 +409,9 @@ TEST_CASE("remote: one controller drives a node while viewers watch it read-only
         REQUIRE((*controller)->run(run));
         const SpectrumFramePtr moved = collector.waitForPass(8s, 400e6);
         REQUIRE(moved != nullptr);
-        CHECK((*viewer)->stateSerial() != serialBefore);
+        // The frames and the State telling of the change come separately, in
+        // either order.
+        CHECK(waitUntil(10s, [&] { return (*viewer)->stateSerial() != serialBefore; }));
         const std::optional<Profile> told = (*viewer)->nodeProfile();
         REQUIRE(told);
         REQUIRE_FALSE(told->sweepPlan.segments.empty());
