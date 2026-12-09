@@ -32,9 +32,17 @@ if(NOT SWEEPPP_SANITIZER STREQUAL "")
     # Vendored code is excluded with specific, documented reasons -- see the
     # ignore list. A sanitized build is only useful if its output is signal,
     # and hundreds of identical reports from inside FFTW are not.
+    #
+    # Clang only: GCC has no such option and rejects the flag outright, which
+    # used to make `make asan` fail on a Linux machine before compiling a
+    # single file. GCC builds are sanitized without the list -- noisier inside
+    # FFTW, and still far better than not running at all.
     set(_san_ignorelist "${CMAKE_CURRENT_LIST_DIR}/sanitizer-ignorelist.txt")
-    if(EXISTS "${_san_ignorelist}")
+    if(EXISTS "${_san_ignorelist}" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         add_compile_options("-fsanitize-ignorelist=${_san_ignorelist}")
+    elseif(EXISTS "${_san_ignorelist}")
+        message(STATUS "Sanitizers: ${CMAKE_CXX_COMPILER_ID} has no ignore list; "
+                       "vendored code is instrumented too (CC=clang CXX=clang++ avoids it)")
     endif()
 
     message(STATUS "Sanitizers enabled: ${_san_joined}")

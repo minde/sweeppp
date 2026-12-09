@@ -15,10 +15,27 @@ What changed in each release of Sweep++. The app shows the new entries as
   viewers can watch at once.
 - **Several ranges from the command line.** `sweeppp-cli sweep`, `calibrate`
   and `serve` take `--range 850M-940M`, repeated once per range.
+- **Taking over a node no longer starts a tug of war.** When a second desktop
+  takes control of a node, the first turns read-only and keeps watching,
+  instead of being dropped and taking the node straight back.
 
 ![Saved network devices in the device chooser](resources/whats-new/network-devices.png)
 
 ![Connecting to a PlutoSDR on the network](resources/whats-new/network-device-dialog.png)
+
+### Fixed
+
+- A node whose saved run was damaged by a power cut starts sweeping the whole
+  range instead of sitting idle.
+- A sweep with an impossible setting (an RBW a thousand times too fine, a
+  range with no end) is refused with a reason instead of freezing the node or
+  the app.
+- Starting a sweep on a node straight after connecting to it could leave the
+  display empty.
+- Settings files are written to disk before they replace the old ones, so a
+  power cut does not leave an empty file.
+- A profile with its panel dividers at the very edge no longer stops the app
+  on some Linux builds.
 
 ## [0.2.0] - 2026-10-10
 

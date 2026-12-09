@@ -153,11 +153,14 @@ RemoteDevice::~RemoteDevice() {
 Status RemoteDevice::handshake(Connection& connection) {
     // A controller says the oldest protocol, which is all it uses, so that it
     // still works against a node not yet updated; see kOldestProtocolVersion.
-    const std::uint32_t protocol = m_endpoint.watch ? kProtocolVersion : kOldestProtocolVersion;
+    // A client another one took control from comes back as the viewer the
+    // node made of it, or reconnecting would take the node back by itself.
+    const bool watch = m_endpoint.watch || m_displaced.load();
+    const std::uint32_t protocol = watch ? kProtocolVersion : kOldestProtocolVersion;
     ::toml::table hello{{"protocol", static_cast<std::int64_t>(protocol)},
                         {"token", m_endpoint.token},
                         {"client", std::format("Sweep++ {}", versionString())},
-                        {"role", std::string(m_endpoint.watch ? kRoleWatch : kRoleControl)}};
+                        {"role", std::string(watch ? kRoleWatch : kRoleControl)}};
     if (auto sent = connection.send(tomlMessage(MessageType::Hello, hello)); !sent) {
         return sent;
     }
@@ -260,11 +263,21 @@ void RemoteDevice::adoptWelcome(const ::toml::table& welcome) {
     // What the node made of this client, which is not always what was asked:
     // a watch token makes a viewer of anyone. A node from before roles says
     // nothing, and there every client is the controller.
-    m_readOnly.store(welcome["role"].value_or(std::string{kRoleControl}) == kRoleWatch);
+    const bool readOnly = welcome["role"].value_or(std::string{kRoleControl}) == kRoleWatch;
+    const bool roleChanged = m_readOnly.exchange(readOnly) != readOnly;
 
     if (changed || m_parameters.empty()) {
         m_serverParameters = std::move(parameters);
         rebuildParameters();
+    } else if (roleChanged) {
+        // In place, for the same reason: the list is the same, only whether
+        // this client may set what is on it has changed.
+        for (std::size_t i = 0; i < m_serverParameters.size() && i < m_parameters.size(); ++i) {
+            m_parameters[i].readOnly = readOnly || m_serverParameters[i].readOnly;
+        }
+    }
+    if (roleChanged) {
+        m_stateSerial.fetch_add(1);
     }
 }
 
@@ -298,10 +311,15 @@ void RemoteDevice::adoptState(const ::toml::table& state) {
             m_nodeProfile = std::move(*parsed);
         }
     }
+    // An error the node has not reported before means the run this client was
+    // watching is over. The same one again is only the node repeating itself --
+    // in a State sent before it heard this client's latest `run`, and arriving
+    // after -- and must not switch off a stream that was just asked for.
     const std::string error = state["error"].value_or(std::string{});
-    if (!error.empty() && !m_nodeRunning) {
+    if (!error.empty() && !m_nodeRunning && error != m_nodeError) {
         m_active.store(false);
     }
+    m_nodeError = error;
     m_stateSerial.fetch_add(1);
 }
 
@@ -676,9 +694,17 @@ void RemoteDevice::handle(const Message& message) {
         return;
     }
     switch (message.type) {
-    case MessageType::Welcome:
+    case MessageType::Welcome: {
+        // Mid-stream, a Welcome is the node saying this client's role has
+        // changed: another one took control, and this one now watches.
+        const bool controlled = !m_readOnly.load();
         adoptWelcome(*table);
+        if (controlled && m_readOnly.load()) {
+            logInfo("remote", "another client took control of {}; now read-only", m_endpoint.host);
+            m_displaced.store(true);
+        }
         return;
+    }
     case MessageType::State:
         adoptState(*table);
         return;
@@ -715,10 +741,17 @@ void RemoteDevice::handle(const Message& message) {
         pushNotice(std::move(level), std::move(text));
         return;
     }
-    case MessageType::Reject:
-        pushNotice("error", std::format("the node refused this client: {}",
-                                        (*table)["reason"].value_or(std::string{})));
+    case MessageType::Reject: {
+        // Mid-stream, the node is showing this client out -- another one took
+        // control and it serves no viewers. Coming back would only take the
+        // node from that one, so the link stays down until the operator
+        // connects again.
+        std::string reason = (*table)["reason"].value_or(std::string{});
+        pushNotice("error", std::format("the node refused this client: {}", reason));
+        const std::lock_guard lock(m_mutex);
+        m_refused = std::move(reason);
         return;
+    }
     default:
         return;
     }
@@ -847,6 +880,16 @@ void RemoteDevice::linkLoop(std::stop_token stop) {
         }
 
         if (!connection) {
+            {
+                std::unique_lock lock(m_mutex);
+                if (!m_refused.empty()) {
+                    m_linkState = std::format("refused: {}", m_refused);
+                    lock.unlock();
+                    std::unique_lock wake(m_wakeMutex);
+                    m_wake.wait_for(wake, stop, 1s, [] { return false; });
+                    continue;
+                }
+            }
             // Reconnect, with backoff: a modem coming back after a reboot is
             // reached within seconds, a link that is gone for an hour costs a
             // connection attempt every fifteen.
@@ -943,9 +986,16 @@ void RemoteDevice::linkLoop(std::stop_token stop) {
         }
 
         if (lost && !stop.stop_requested()) {
+            bool refused = false;
+            {
+                const std::lock_guard lock(m_mutex);
+                refused = !m_refused.empty();
+            }
             logInfo("remote", "link to {} lost: {}", m_endpoint.host, why);
-            pushNotice("warning", std::format("link to {} lost: {}; reconnecting",
-                                              m_endpoint.host, why));
+            if (!refused) {
+                pushNotice("warning", std::format("link to {} lost: {}; reconnecting",
+                                                  m_endpoint.host, why));
+            }
             m_connected.store(false);
             m_downBytesPerSec.store(0.0);
             m_pingSentNs.store(0);

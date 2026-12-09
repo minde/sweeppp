@@ -147,6 +147,7 @@ private:
     std::map<std::string, SdrValue, std::less<>> m_values;
     bool m_nodeRunning = false;
     bool m_nodeSweeping = true;
+    std::string m_nodeError; ///< the error in the last State, to tell a new one
     std::optional<Profile> m_nodeProfile;
     std::optional<Profile> m_lastRun;
     std::string m_linkState = "connecting";
@@ -157,6 +158,13 @@ private:
     std::atomic<bool> m_connected{false};
     std::atomic<bool> m_active{false};
     std::atomic<bool> m_readOnly{false};
+    /// Another client took control and the node made this one a viewer: it
+    /// reconnects as one. Only a new connection by the operator asks for
+    /// control again.
+    std::atomic<bool> m_displaced{false};
+    /// Why the node showed this client out mid-stream (guarded by m_mutex).
+    /// Non-empty stops the reconnecting.
+    std::string m_refused;
     std::atomic<std::uint64_t> m_stateSerial{0};
 
     // Link preferences, sent to the node as a `stream` control.

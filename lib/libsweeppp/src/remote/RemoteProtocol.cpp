@@ -88,7 +88,11 @@ std::string errnoText() {
 Message textMessage(MessageType type, std::string_view text) {
     Message message{.type = type, .payload = {}};
     message.payload.resize(text.size());
-    std::memcpy(message.payload.data(), text.data(), text.size());
+    // Not for nothing: an empty view may have a null data(), which memcpy
+    // may not be given even for zero bytes.
+    if (!text.empty()) {
+        std::memcpy(message.payload.data(), text.data(), text.size());
+    }
     return message;
 }
 
@@ -752,11 +756,18 @@ Result<QuantisedFrame> decodeFrame(const Message& message) {
         return fail(ErrorCode::ProtocolError, "frame sizes do not add up");
     }
 
+    // Before anything is reserved for it: a few dozen bytes must not be able
+    // to claim tens of megabytes. Raw levels are a byte each, and deflate
+    // cannot expand by more than about 1032 to 1.
+    const bool raw = encoding == static_cast<std::uint8_t>(LevelEncoding::Raw);
+    if (raw ? dataBytes != count
+            : static_cast<std::uint64_t>(count) >
+                  static_cast<std::uint64_t>(dataBytes) * 1032U + 64U) {
+        return fail(ErrorCode::ProtocolError, "frame sizes do not add up");
+    }
+
     frame.levels.resize(count);
-    if (encoding == static_cast<std::uint8_t>(LevelEncoding::Raw)) {
-        if (dataBytes != count) {
-            return fail(ErrorCode::ProtocolError, "frame sizes do not add up");
-        }
+    if (raw) {
         if (auto read = in.readBytes(frame.levels.data(), count); !read) {
             return fail(ErrorCode::ProtocolError, "truncated frame");
         }

@@ -88,9 +88,11 @@ struct ServerOptions {
 /// the remote protocol.
 ///
 /// One controller drives it at a time. A second one that authenticates
-/// replaces the first rather than being refused, because on a flaky link the
+/// takes control rather than being refused, because on a flaky link the
 /// first is most often the same operator's connection that died without
-/// either side noticing yet. Alongside it any number of viewers (up to
+/// either side noticing yet. The first becomes a viewer, so that if it is
+/// another desktop it keeps watching and does not take the node back by
+/// reconnecting. Alongside it any number of viewers (up to
 /// `maxViewers`) receive the same spectrum, each at its own rate, resolution
 /// and zoom window, and can change nothing on the node. The sweep belongs to
 /// the node, not to a connection: clients disconnecting -- or never connecting

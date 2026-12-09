@@ -522,9 +522,10 @@ jobs:
         run: ctest --test-dir build/dev --output-on-failure
 
 
-  # Clang, not GCC: cmake/Sanitizers.cmake passes -fsanitize-ignorelist=, which
-  # is a Clang-only option -- g++ rejects it outright. g++-14 is installed
-  # alongside so Clang has a libstdc++ with <print> and <expected>.
+  # Clang, not GCC: the ignore list in cmake/Sanitizers.cmake that keeps
+  # vendored code out of the reports is a Clang-only option, and a GCC build
+  # goes without it. g++-14 is installed alongside so Clang has a libstdc++
+  # with <print> and <expected>.
   #
   # Clang 19 is the floor, and the runner image stops at 18.1.3, so it comes
   # from apt.llvm.org. libstdc++ gates <expected> and <format> on
@@ -596,6 +597,42 @@ jobs:
 
       - name: Test
         run: ctest --preset ${{ matrix.preset }}
+
+  # The node runs unattended, so "passes" is not enough: it has to pass every
+  # time, and keep passing while links cut out and clients come and go. Each
+  # link and node test is run several times over -- a test that fails one run
+  # in twenty is a fault that turns up once per exercise -- and then the
+  # fault-injection tests are run long. `make soak` at its default ten minutes
+  # a test, and the hardware procedure, are for before a deployment:
+  # docs/testing.md.
+  reliability:
+    name: reliability (repeat + soak)
+    needs: [gate, approve]
+    if: always() && (needs.gate.outputs.trusted == 'true' || needs.approve.result == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CC: gcc-14
+      CXX: g++-14
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends $LINUX_PACKAGES g++-14
+
+      - name: Cache fetched dependencies
+        uses: actions/cache@v6
+        with:
+          path: build/dev/_deps
+          key: deps-pr-reliability-${{ hashFiles('cmake/Dependencies.cmake') }}
+
+      - name: Repeat
+        run: make flaky REPEAT=10
+
+      - name: Soak
+        run: make soak SOAK_SECONDS=45
 
   # libsweepsfile is MIT, dependency-free and meant to be usable by projects
   # that have never heard of Sweep++, so it is checked the way such a consumer

@@ -215,6 +215,25 @@ public:
         send(tomlMessage(MessageType::Notice, noticeTable(level, message)));
     }
 
+    /// Another client took control. This one keeps its stream and becomes a
+    /// viewer, or -- on a node that takes no viewers -- is told so and closed.
+    ///
+    /// Only marks it: the sender thread does the telling. The link may be a
+    /// dead one nobody has noticed yet, and a send on it from the newcomer's
+    /// thread could hold the newcomer up for the whole send timeout.
+    void displace(std::string_view by, bool mayWatch) {
+        {
+            const std::lock_guard lock(m_prefsMutex);
+            m_displacedBy = by;
+        }
+        if (mayWatch) {
+            // At once, so nothing it sends from here on drives the node.
+            m_viewer.store(true);
+        }
+        m_displaced.store(mayWatch ? kDisplacedToWatch : kDisplacedAndRefused);
+        m_server.m_tap->poke();
+    }
+
     /// Makes the next frame a keyframe and resends the config ahead of it.
     void resync() {
         m_resync.store(true);
@@ -222,6 +241,38 @@ public:
     }
 
 private:
+    static constexpr int kDisplacedToWatch = 1;
+    static constexpr int kDisplacedAndRefused = 2;
+
+    /// Tells a displaced client what became of it; false if it was closed.
+    bool announceDisplaced(int how) {
+        std::string by;
+        {
+            const std::lock_guard lock(m_prefsMutex);
+            by = m_displacedBy;
+        }
+        if (how == kDisplacedAndRefused) {
+            send(tomlMessage(
+                MessageType::Reject,
+                ::toml::table{{"reason", std::format("{} took control of this node, and it "
+                                                     "takes no viewers (--max-viewers 0)",
+                                                     by)}}));
+            close();
+            return false;
+        }
+        // A Welcome mid-stream is how a client learns its role: the same
+        // message that told it the first time, so clients from before this
+        // understand it too.
+        ::toml::table welcome = m_server.welcomeTable();
+        welcome.insert_or_assign("role", std::string(kRoleWatch));
+        send(tomlMessage(MessageType::Welcome, welcome));
+        notice("warning", std::format("{} took control of this node; this connection is now "
+                                      "read-only. Connect again to take control back.",
+                                      by));
+        sendState();
+        return m_alive.load();
+    }
+
     struct Prefs {
         double maxFps = 5.0;
         std::size_t maxBins = 4096;
@@ -350,14 +401,22 @@ private:
         if (op == "stream") {
             {
                 const std::lock_guard lock(m_prefsMutex);
-                m_prefs.maxFps = std::clamp(control["max_fps"].value_or(m_prefs.maxFps), 0.2, 60.0);
+                // Not a NaN: std::clamp passes one through, and the sender
+                // divides by this.
+                if (const double fps = control["max_fps"].value_or(m_prefs.maxFps);
+                    std::isfinite(fps)) {
+                    m_prefs.maxFps = std::clamp(fps, 0.2, 60.0);
+                }
                 m_prefs.maxBins = static_cast<std::size_t>(std::clamp<std::int64_t>(
                     control["max_bins"].value_or(static_cast<std::int64_t>(m_prefs.maxBins)), 64,
                     1 << 20));
                 m_prefs.compress = control["compress"].value_or(m_prefs.compress);
                 m_prefs.partials = control["partials"].value_or(m_prefs.partials);
-                m_prefs.viewFromHz = control["view_from"].value_or(0.0);
-                m_prefs.viewToHz = control["view_to"].value_or(0.0);
+                const double viewFromHz = control["view_from"].value_or(0.0);
+                const double viewToHz = control["view_to"].value_or(0.0);
+                const bool window = std::isfinite(viewFromHz) && std::isfinite(viewToHz);
+                m_prefs.viewFromHz = window ? viewFromHz : 0.0;
+                m_prefs.viewToHz = window ? viewToHz : 0.0;
             }
             resync();
             return;
@@ -537,6 +596,11 @@ private:
             }
             const auto intervalNs = static_cast<std::uint64_t>(1e9 / prefs.maxFps);
 
+            if (const int displaced = m_displaced.exchange(0);
+                displaced != 0 && !announceDisplaced(displaced)) {
+                break;
+            }
+
             // Housekeeping first, whatever the frames are doing.
             std::uint64_t nowNs = monotonicNs();
             if (nowNs - lastPingNs >=
@@ -683,6 +747,10 @@ private:
     std::atomic<bool> m_viewer{false};
     std::atomic<bool> m_streaming{false};
     std::atomic<bool> m_resync{true};
+    /// Set by `displace`, taken by the sender; `m_displacedBy` (guarded by
+    /// `m_prefsMutex`) names who took control.
+    std::atomic<int> m_displaced{0};
+    std::string m_displacedBy;
     /// Frames sent and not yet acknowledged; see kFramesInFlight.
     std::atomic<int> m_inFlight{0};
     std::atomic<std::uint64_t> m_windowWaits{0};
@@ -765,8 +833,25 @@ Status Server::open() {
 
     // The run: the command line's, else the one the node was last running,
     // else the radio's whole range.
+    // The radio's whole range, at its fastest rate: what a node sweeps when
+    // nobody has told it anything, or when what it was told cannot be used.
+    const auto wholeRange = [this] {
+        Profile whole;
+        const SdrDeviceInfo& info = m_device->info();
+        whole.name = "remote";
+        whole.sweeping = true;
+        whole.sweepPlan.segments = {
+            SweepSegment{.startHz = info.minFrequencyHz, .stopHz = info.maxFrequencyHz}};
+        const std::vector<double> rates = m_device->supportedSampleRates();
+        if (const auto fastest = std::ranges::max_element(rates); fastest != rates.end()) {
+            whole.sweepPlan.sampleRate = *fastest;
+        }
+        return whole;
+    };
+
     Profile run;
     bool haveRun = false;
+    bool fromStateFile = false;
     if (m_options.initialRun) {
         run = *m_options.initialRun;
         haveRun = true;
@@ -774,24 +859,28 @@ Status Server::open() {
         if (auto loaded = Profile::load(m_options.stateFile)) {
             run = std::move(*loaded);
             haveRun = true;
+            fromStateFile = true;
             logInfo("remote", "resuming the run kept in {}", m_options.stateFile.string());
         } else {
             logWarn("remote", "{}", loaded.error().describe());
         }
     }
     if (!haveRun) {
-        const SdrDeviceInfo& info = m_device->info();
-        run.name = "remote";
-        run.sweeping = true;
-        run.sweepPlan.segments = {
-            SweepSegment{.startHz = info.minFrequencyHz, .stopHz = info.maxFrequencyHz}};
-        const std::vector<double> rates = m_device->supportedSampleRates();
-        if (const auto fastest = std::ranges::max_element(rates); fastest != rates.end()) {
-            run.sweepPlan.sampleRate = *fastest;
-        }
+        run = wholeRange();
     }
 
-    if (auto applied = applyRun(run, m_options.autostart); !applied) {
+    auto applied = applyRun(run, m_options.autostart);
+    if (!applied && fromStateFile) {
+        // A state file can be read and still be useless: cut short by the
+        // power failing as it was written, it parses as a run with no ranges.
+        // An unattended node left idle by that sweeps and records nothing
+        // until somebody notices, so it falls back as it does for a file that
+        // does not parse at all.
+        logWarn("remote", "the run kept in {} cannot be used ({}); sweeping the whole range",
+                m_options.stateFile.string(), applied.error().describe());
+        applied = applyRun(wholeRange(), m_options.autostart);
+    }
+    if (!applied) {
         logWarn("remote", "the starting run did not apply: {}", applied.error().describe());
     }
 
@@ -1291,15 +1380,22 @@ void Server::adopt(std::shared_ptr<Session> session) {
     if (session->viewer()) {
         return;
     }
-    // Closed without a goodbye: the old link is most likely the dead one,
-    // and a send on it could sit out the whole send timeout.
+    // The one before it becomes a viewer rather than being dropped. Dropped,
+    // a desktop that is still there reconnects by itself and takes the node
+    // straight back, and two of them hand it to and fro for as long as both
+    // are open. As a viewer it stays connected and stays a viewer, so control
+    // rests with whoever asked for it last. If the old link was a dead one
+    // instead -- the same operator, reconnecting -- the viewer it leaves is
+    // dropped when its silence runs out, like any other. It is not held to
+    // `maxViewers`: it was being served already.
+    const bool mayWatch = m_options.maxViewers > 0;
     const std::lock_guard lock(m_sessionsMutex);
     for (const auto& existing : m_sessions) {
         if (existing != session && existing->authenticated() && existing->alive() &&
             !existing->viewer()) {
-            logInfo("remote", "{} replaces {} as the controller", session->peer(),
-                    existing->peer());
-            existing->close();
+            logInfo("remote", "{} takes control from {}, which {}", session->peer(),
+                    existing->peer(), mayWatch ? "now watches" : "is dropped");
+            existing->displace(session->peer(), mayWatch);
         }
     }
 }

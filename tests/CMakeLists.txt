@@ -15,6 +15,7 @@ set(SWEEPPP_TEST_SOURCES
     test_session.cpp
     test_profile.cpp
     test_remote.cpp
+    test_remote_faults.cpp
     test_sweep.cpp
     test_theme.cpp
     test_toast.cpp
@@ -73,3 +74,14 @@ include("${doctest_SOURCE_DIR}/scripts/cmake/doctest.cmake")
 doctest_discover_tests(sweeppp-tests
     PROPERTIES ENVIRONMENT
         "TSAN_OPTIONS=halt_on_error=1;ASAN_OPTIONS=abort_on_error=1:detect_leaks=0;UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")
+
+# A power cut, done to the real binary: sweeppp-cli serve killed mid-sweep and
+# started again, several times. A shell script because what is under test is
+# the process -- its files on disk and its start-up -- not a class.
+if(UNIX AND TARGET sweeppp-cli AND TARGET sweeps)
+    add_test(NAME "reliability: a node killed mid-sweep keeps its recordings and resumes"
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/reliability/power-cut.sh"
+                $<TARGET_FILE:sweeppp-cli> $<TARGET_FILE:sweeps>)
+    set_tests_properties("reliability: a node killed mid-sweep keeps its recordings and resumes"
+        PROPERTIES TIMEOUT 300)
+endif()

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <span>
@@ -31,6 +32,14 @@ struct SweepSegment {
     [[nodiscard]] double spanHz() const noexcept { return stopHz - startHz; }
     [[nodiscard]] bool valid() const noexcept { return stopHz > startHz; }
 };
+
+/// The most a plan may ask of the machine. Far above anything a radio here
+/// is swept at (70 MHz to 6 GHz at 200 kHz is 45,000 bins and 600 retunes),
+/// and there so that a plan with a slipped unit or a damaged number is
+/// refused with a reason instead of being attempted.
+inline constexpr std::size_t kMaxPlanFftSize = std::size_t{1} << 24U;  // 16.7 M points
+inline constexpr std::size_t kMaxPlanGridBins = std::size_t{1} << 26U; // 67 M bins
+inline constexpr std::size_t kMaxPlanSteps = 1'000'000;
 
 /// How to trade sweep speed against resolution.
 enum class SweepMode : std::uint8_t {

@@ -399,8 +399,11 @@ the same spectrum and can change nothing on the node.
 - **What a viewer can still set.** Its own "Remote link" settings below, its
   zoom, its own display and its own local recording. Start and Stop start and
   stop the stream to that viewer only.
-- **A second controller still takes over** from the first, as before. Viewers
-  are left connected when that happens.
+- **A second controller takes over** from the first. The first is not dropped:
+  it is told, turns read-only and keeps watching, and it stays a viewer if its
+  link drops and reconnects. To take control back, connect again. Viewers are
+  left connected throughout. (On a node started with `--max-viewers 0` there
+  is no viewer to become: the first is shown out and does not reconnect.)
 - **A token that can only watch.** Start the node with `--watch-token <secret>`
   as well as `--token`. Whoever connects with the watch token is a viewer,
   whether they tick Read-only or not. Without it, a viewer uses the node's own
@@ -648,6 +651,13 @@ binary.
 **Handshake.** The client sends Hello. The server answers Reject, or Welcome
 followed by State. Anything else within 10 s closes the connection.
 
+**Takeover.** When a controller connects and there is one already, the node
+sends the earlier one a second Welcome with `role = "watch"`, a warning Notice
+and the State, and treats it as a viewer from then on. A client that receives
+a Welcome mid-stream adopts the role in it. On a node that takes no viewers
+the earlier controller is sent a Reject and closed, and a client that gets a
+Reject mid-stream stops reconnecting.
+
 **Roles and versions.** The protocol is at version 3, which added roles. A node
 serves versions 2 and 3; a version 2 client is a controller. A controller sends
 2 in its Hello, since it uses nothing newer, so a new desktop still drives an
@@ -800,6 +810,10 @@ This fork fills in those gaps, following the code's existing patterns.
 
 ## 13. Testing that was done
 
+How to test a build before it goes to the field, in software and then on the
+hardware, is in [testing.md](testing.md). What follows is what was done when
+remote mode was written.
+
 - **Unit and end-to-end tests:** `ctest --preset dev`, or
   `./build/dev/dist/sweeppp-tests -tc="remote*"`. All 278 tests in the suite
   pass, including the 5 new ones.
@@ -868,8 +882,9 @@ This fork fills in those gaps, following the code's existing patterns.
 - **Desktop performance graphs** (FFT load, USB link) show the desktop's idle
   pipeline. The node's equivalents are in the device panel's health readings.
 - **One controller at a time.** A second desktop that is not connected
-  read-only takes over. The displaced desktop reconnects and takes it back, so
-  two controllers left open keep displacing each other; connect all but one
-  read-only.
+  read-only takes control, and the first becomes a viewer. Control goes to
+  whoever asked for it last; there is no way to refuse a takeover from someone
+  who holds the node's token. Give people who should only watch the
+  `--watch-token`.
 - **A viewer of a stopped node waits.** Its Start arms the stream, and frames
   arrive once the controller starts the node.
