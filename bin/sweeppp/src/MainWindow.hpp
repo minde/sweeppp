@@ -523,6 +523,7 @@ private:
     std::string m_networkAddress;
     /// The id it was saved under before this edit, or empty for a new one.
     std::string m_networkOriginalId;
+    bool m_networkWatch = false; ///< a node, connected to as a viewer
 
     /// Whether a radio was open last frame, so the frame one arrives on can be
     /// told from every frame after it.

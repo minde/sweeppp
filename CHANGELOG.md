@@ -10,6 +10,9 @@ What changed in each release of Sweep++. The app shows the new entries as
 - **PlutoSDR.** The ADALM-PLUTO, over USB or by network address.
 - **Network devices.** Device → Connect to network device adds a PlutoSDR on
   the network, and keeps it listed under Network.
+- **Watching a node together.** Tick Read-only when connecting to a Sweep++
+  node to watch it without taking it from whoever is controlling it. Several
+  viewers can watch at once.
 
 ![Saved network devices in the device chooser](resources/whats-new/network-devices.png)
 

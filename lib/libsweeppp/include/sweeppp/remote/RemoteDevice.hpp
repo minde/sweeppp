@@ -21,7 +21,8 @@
 namespace sweeppp::remote {
 
 /// The driver name a Sweep++ node is opened by: `remote`, with an id of
-/// "host[:port]" or "token@host[:port]".
+/// "host[:port]" or "token@host[:port]"; a `watch:` in front connects as a
+/// viewer.
 inline constexpr std::string_view kRemoteDriver = "remote";
 
 /// A radio on a Sweep++ node somewhere else.
@@ -93,6 +94,16 @@ public:
     /// `stopRun`, `detach`, and a run the node could not start.
     [[nodiscard]] bool active() const noexcept { return m_active.load(); }
 
+    /// Whether the node made this client a viewer: it receives the stream and
+    /// can change nothing on the node. `run` then only attaches, `stopRun`
+    /// only stops the stream here, and the radio's parameters refuse writes.
+    /// Asked for with `watch:` in the id, or imposed by the node's watch token.
+    [[nodiscard]] bool readOnly() const noexcept { return m_readOnly.load(); }
+
+    /// Moves every time the node describes its state -- for a viewer, the cue
+    /// that its controller may have changed the run.
+    [[nodiscard]] std::uint64_t stateSerial() const noexcept { return m_stateSerial.load(); }
+
     /// What the node last said about itself.
     [[nodiscard]] bool nodeRunning() const;
     [[nodiscard]] std::optional<Profile> nodeProfile() const;
@@ -145,6 +156,8 @@ private:
 
     std::atomic<bool> m_connected{false};
     std::atomic<bool> m_active{false};
+    std::atomic<bool> m_readOnly{false};
+    std::atomic<std::uint64_t> m_stateSerial{0};
 
     // Link preferences, sent to the node as a `stream` control.
     double m_maxFps = 5.0;

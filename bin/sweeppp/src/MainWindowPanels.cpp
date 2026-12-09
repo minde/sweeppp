@@ -515,6 +515,10 @@ constexpr std::array kNetworkKinds{
                 .scheme = "tcp:"},
 };
 
+/// In front of a node's id in place of its scheme: connect as a viewer.
+constexpr std::string_view kWatchScheme = "watch:";
+constexpr std::string_view kNodeDriver = "remote";
+
 /// What was typed, without the spaces a paste brings along.
 [[nodiscard]] std::string trimmed(std::string_view text) {
     const std::size_t first = text.find_first_not_of(" \t\r\n");
@@ -1271,6 +1275,7 @@ void MainWindow::beginEditingNetworkDevice(const AppSettings::NetworkDevice* dev
     m_networkName.clear();
     m_networkAddress.clear();
     m_networkOriginalId.clear();
+    m_networkWatch = false;
 
     if (device != nullptr) {
         for (std::size_t i = 0; i < kNetworkKinds.size(); ++i) {
@@ -1279,9 +1284,16 @@ void MainWindow::beginEditingNetworkDevice(const AppSettings::NetworkDevice* dev
             }
         }
         const std::string_view scheme = kNetworkKinds[m_networkKind].scheme;
+        std::string_view address = device->id;
+        if (device->driver == kNodeDriver && address.starts_with(kWatchScheme)) {
+            m_networkWatch = true;
+            address.remove_prefix(kWatchScheme.size());
+        }
+        if (address.starts_with(scheme)) {
+            address.remove_prefix(scheme.size());
+        }
         m_networkName = device->name;
-        m_networkAddress =
-            device->id.starts_with(scheme) ? device->id.substr(scheme.size()) : device->id;
+        m_networkAddress = std::string(address);
         m_networkOriginalId = device->id;
     }
     m_showNetworkDialog = true;
@@ -1332,9 +1344,26 @@ void MainWindow::drawNetworkDeviceDialog() {
 
     // A pasted "ip:" is the id's own spelling, and is taken as meant.
     std::string address = trimmed(m_networkAddress);
+    const bool isNode = kind.driver == kNodeDriver;
+    if (isNode && address.starts_with(kWatchScheme)) {
+        m_networkWatch = true;
+        address.erase(0, kWatchScheme.size());
+    }
     if (address.starts_with(kind.scheme)) {
         address.erase(0, std::string_view(kind.scheme).size());
     }
+
+    if (isNode) {
+        field("Read-only", nullptr, 0.0F, 80.0F);
+        ImGui::Checkbox("##networkwatch", &m_networkWatch);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Watch the node without driving it: its range and settings\n"
+                              "stay with whoever controls it, and that controller is not\n"
+                              "disconnected. Several viewers can watch at once.");
+        }
+    }
+    const std::string id = isNode && m_networkWatch ? std::string(kWatchScheme) + address
+                                                    : std::string(kind.scheme) + address;
 
     ImGui::Separator();
 
@@ -1347,9 +1376,8 @@ void MainWindow::drawNetworkDeviceDialog() {
     // Saved either way: a device worth connecting to once is worth finding in
     // the list again.
     const auto save = [&]() -> AppSettings::NetworkDevice {
-        AppSettings::NetworkDevice saved{.driver = kind.driver,
-                                         .id = std::string(kind.scheme) + address,
-                                         .name = trimmed(m_networkName)};
+        AppSettings::NetworkDevice saved{
+            .driver = kind.driver, .id = id, .name = trimmed(m_networkName)};
         m_state.putNetworkDevice(saved, m_networkOriginalId);
         return saved;
     };

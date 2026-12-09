@@ -111,6 +111,10 @@ struct Options {
     bool autostart = false;
     /// Listen beyond loopback without a token. Refused unless asked for.
     bool allowNoToken = false;
+    /// serve: a token that only ever makes a viewer.
+    std::string watchToken;
+    /// serve: viewers served at once.
+    std::size_t maxViewers = 8;
 
     /// extract
     double fromSeconds = 0.0;

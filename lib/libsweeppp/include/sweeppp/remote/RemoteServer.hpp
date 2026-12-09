@@ -34,8 +34,17 @@ struct ServerOptions {
     std::string listenAddress = "127.0.0.1";
     std::uint16_t port = kDefaultPort;
 
-    /// Required of every client when non-empty.
+    /// Required of every client when non-empty. Its holder may drive the node.
     std::string token;
+
+    /// A second token that only ever makes a viewer: whoever presents it gets
+    /// the stream and can change nothing, whatever role it asks for. Empty
+    /// means there is none, and viewers use `token` like everyone else.
+    std::string watchToken;
+
+    /// Viewers served at once; each costs a sender thread and its share of the
+    /// uplink. A further one is refused. 0 takes none.
+    std::size_t maxViewers = 8;
 
     /// "hackrf", "hackrf:<serial>", "synthetic"...
     std::string deviceSpecifier = "synthetic";
@@ -78,12 +87,14 @@ struct ServerOptions {
 /// A headless node: the radio, the pipeline and the sweep engine, driven over
 /// the remote protocol.
 ///
-/// One client is served at a time. A second one that authenticates replaces
-/// the first rather than being refused, because on a flaky link the first is
-/// most often the same operator's connection that died without either side
-/// noticing yet. The sweep belongs to the node, not to the connection:
-/// a client disconnecting -- or never connecting -- leaves it running, and it
-/// keeps recording.
+/// One controller drives it at a time. A second one that authenticates
+/// replaces the first rather than being refused, because on a flaky link the
+/// first is most often the same operator's connection that died without
+/// either side noticing yet. Alongside it any number of viewers (up to
+/// `maxViewers`) receive the same spectrum, each at its own rate, resolution
+/// and zoom window, and can change nothing on the node. The sweep belongs to
+/// the node, not to a connection: clients disconnecting -- or never connecting
+/// -- leave it running, and it keeps recording.
 /// What the node is doing, in numbers: for `sweeppp-cli doctor`, which runs a
 /// node for a few seconds and judges the radio, the USB link and the CPU by it.
 struct NodeHealth {
@@ -166,6 +177,8 @@ private:
 
     void adopt(std::shared_ptr<Session> session);
     void reapSessions();
+    [[nodiscard]] std::size_t viewerCount() const;
+    [[nodiscard]] bool controllerConnected() const;
 
     ServerOptions m_options;
 
@@ -216,7 +229,7 @@ private:
     std::string m_watchdogFatal;
 
     Listener m_listener;
-    std::mutex m_sessionsMutex;
+    mutable std::mutex m_sessionsMutex;
     std::vector<std::shared_ptr<Session>> m_sessions;
 
     bool m_pluginsAttached = false;

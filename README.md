@@ -93,6 +93,9 @@ One click copies a PNG of the spectrum and waterfall to the clipboard.
   node: radio, USB, sample flow, coverage, overload, clock, disk, temperature
   and Tailscale, with suggested fixes.
 - **`sweeppp-cli watch`**, a terminal client for checking a node and its link.
+- **Viewers.** One client controls a node; others connect read-only and watch
+  the same sweep alongside it. `--watch-token` gives out a token that can only
+  watch.
 - Saved settings for a different radio are skipped quietly, and the sweep
   editor keeps ranges within what the open radio can tune.
 
