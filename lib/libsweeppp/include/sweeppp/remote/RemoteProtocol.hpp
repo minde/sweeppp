@@ -39,7 +39,15 @@
 namespace sweeppp::remote {
 
 /// 2: frame acknowledgements, zoom detail frames, the node's native bin width.
-inline constexpr std::uint32_t kProtocolVersion = 2;
+/// 3: roles. Hello may ask for `role = "watch"`, and Welcome says which role
+///    was given.
+inline constexpr std::uint32_t kProtocolVersion = 3;
+/// The oldest protocol a node still serves. A protocol 2 client knows nothing
+/// of roles and is a controller, as every client was then. A controller also
+/// still says 2 in its Hello: it uses nothing newer, and so keeps working
+/// against a node that has not been updated. Only a viewer needs a node that
+/// knows what one is -- an older node would let it take the controller's place.
+inline constexpr std::uint32_t kOldestProtocolVersion = 2;
 inline constexpr std::uint16_t kDefaultPort = 7332;
 
 /// Frames the node sends ahead of the client's acknowledgements.
@@ -58,8 +66,8 @@ inline constexpr int kFramesInFlight = 3;
 inline constexpr std::uint32_t kMaxMessageBytes = 64U << 20U;
 
 enum class MessageType : std::uint16_t {
-    Hello = 1,     ///< C->S, TOML: protocol, token, client
-    Welcome = 2,   ///< S->C, TOML: the device and its parameters
+    Hello = 1,     ///< C->S, TOML: protocol, token, client, role
+    Welcome = 2,   ///< S->C, TOML: the device, its parameters, the role given
     Reject = 3,    ///< S->C, TOML: reason; the server closes after it
     Control = 4,   ///< C->S, TOML: op = run | attach | stop | set | stream
     State = 5,     ///< S->C, TOML: running, plan, parameter values, error
@@ -159,10 +167,20 @@ private:
 };
 
 /// "host", "host:port" or "[v6]:port", with an optional "token@" in front.
+/// The two things a client can be to a node.
+///
+/// One **controller** drives it: the range, the radio's settings, start and
+/// stop. Any number of **viewers** receive the same spectrum and can change
+/// nothing but their own stream (rate, resolution, zoom window).
+inline constexpr std::string_view kRoleControl = "control";
+inline constexpr std::string_view kRoleWatch = "watch";
+
+/// "[watch:][tcp:][token@]host[:port]". `watch:` asks to be a viewer.
 struct Endpoint {
     std::string host;
     std::uint16_t port = kDefaultPort;
     std::string token;
+    bool watch = false;
 };
 [[nodiscard]] Result<Endpoint> parseEndpoint(std::string_view text);
 

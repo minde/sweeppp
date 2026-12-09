@@ -126,6 +126,10 @@ Result<std::unique_ptr<RemoteDevice>> RemoteDevice::connect(std::string_view id)
     }
     device->m_connected.store(true);
     device->sendStreamPrefs();
+    if (device->readOnly()) {
+        device->pushNotice("info", "connected read-only: this node is driven from elsewhere, "
+                                   "and its range and settings cannot be changed here");
+    }
 
     device->m_link =
         std::jthread([raw = device.get()](std::stop_token stop) { raw->linkLoop(stop); });
@@ -147,9 +151,13 @@ RemoteDevice::~RemoteDevice() {
 }
 
 Status RemoteDevice::handshake(Connection& connection) {
-    ::toml::table hello{{"protocol", static_cast<std::int64_t>(kProtocolVersion)},
+    // A controller says the oldest protocol, which is all it uses, so that it
+    // still works against a node not yet updated; see kOldestProtocolVersion.
+    const std::uint32_t protocol = m_endpoint.watch ? kProtocolVersion : kOldestProtocolVersion;
+    ::toml::table hello{{"protocol", static_cast<std::int64_t>(protocol)},
                         {"token", m_endpoint.token},
-                        {"client", std::format("Sweep++ {}", versionString())}};
+                        {"client", std::format("Sweep++ {}", versionString())},
+                        {"role", std::string(m_endpoint.watch ? kRoleWatch : kRoleControl)}};
     if (auto sent = connection.send(tomlMessage(MessageType::Hello, hello)); !sent) {
         return sent;
     }
@@ -249,6 +257,10 @@ void RemoteDevice::adoptWelcome(const ::toml::table& welcome) {
     if (!(m_serverCompresses && compressionAvailable())) {
         m_compress = false;
     }
+    // What the node made of this client, which is not always what was asked:
+    // a watch token makes a viewer of anyone. A node from before roles says
+    // nothing, and there every client is the controller.
+    m_readOnly.store(welcome["role"].value_or(std::string{kRoleControl}) == kRoleWatch);
 
     if (changed || m_parameters.empty()) {
         m_serverParameters = std::move(parameters);
@@ -258,6 +270,12 @@ void RemoteDevice::adoptWelcome(const ::toml::table& welcome) {
 
 void RemoteDevice::rebuildParameters() {
     m_parameters = m_serverParameters;
+    if (m_readOnly.load()) {
+        // Shown, greyed: a viewer sees the radio's settings and sets none.
+        for (SdrParameter& parameter : m_parameters) {
+            parameter.readOnly = true;
+        }
+    }
     for (SdrParameter& link : linkParameters(m_serverCompresses && compressionAvailable())) {
         m_parameters.push_back(std::move(link));
     }
@@ -284,6 +302,7 @@ void RemoteDevice::adoptState(const ::toml::table& state) {
     if (!error.empty() && !m_nodeRunning) {
         m_active.store(false);
     }
+    m_stateSerial.fetch_add(1);
 }
 
 // ---- ISdrDevice -----------------------------------------------------------------
@@ -346,6 +365,19 @@ Status RemoteDevice::setParameter(std::string_view key, const SdrValue& value) {
         return ok();
     }
 
+    if (m_readOnly.load()) {
+        // The planner's sample rate (below) is still taken: it is this side's
+        // working value and was never sent. Nothing else is.
+        const std::lock_guard lock(m_mutex);
+        if (key == "sample_rate" && m_nodeSweeping) {
+            m_values.insert_or_assign(std::string(key), *coerced);
+            return ok();
+        }
+        return fail(ErrorCode::PermissionDenied,
+                    "this connection to {} is read-only; '{}' was not changed", m_endpoint.host,
+                    key);
+    }
+
     bool sendIt = true;
     {
         const std::lock_guard lock(m_mutex);
@@ -404,6 +436,22 @@ std::vector<ISdrDevice::HealthReading> RemoteDevice::healthReadings() const {
     }
 
     out.push_back(HealthReading{.label = "Link", .value = state, .alarm = !up});
+
+    // Who else is on the node. Absent from a node that predates roles.
+    const auto viewers = telemetry["viewers"].value<std::int64_t>();
+    if (m_readOnly.load()) {
+        const bool driven = telemetry["controller"].value_or(false);
+        out.push_back(
+            HealthReading{.label = "Role",
+                          .value = std::format("viewer, read-only{}",
+                                               driven ? "" : " (no controller connected)")});
+    } else {
+        out.push_back(HealthReading{.label = "Role",
+                                    .value = viewers && *viewers > 0
+                                                 ? std::format("controller, {} viewer{}", *viewers,
+                                                               *viewers == 1 ? "" : "s")
+                                                 : std::string{"controller"}});
+    }
 
     const double down = m_downBytesPerSec.load();
     out.push_back(HealthReading{.label = "Downlink",
@@ -469,6 +517,11 @@ void RemoteDevice::setFrameSink(FrameBus* bus) {
 }
 
 Status RemoteDevice::run(const Profile& profile) {
+    if (m_readOnly.load()) {
+        // A viewer watches whatever the node is doing, or will do once its
+        // controller starts it.
+        return attach();
+    }
     Profile sent = profile;
     // The link's own settings stay here; the node's radio has no such keys.
     std::erase_if(sent.deviceParameters,
@@ -490,7 +543,8 @@ Status RemoteDevice::attach() {
 
 void RemoteDevice::stopRun() {
     m_active.store(false);
-    (void)sendControl(::toml::table{{"op", "stop"}});
+    // A viewer's Stop stops its own stream; the node is not its to stop.
+    (void)sendControl(::toml::table{{"op", m_readOnly.load() ? "detach" : "stop"}});
 }
 
 void RemoteDevice::detach() {

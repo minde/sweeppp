@@ -349,8 +349,9 @@ void AppState::pollDeviceStartup() {
         // A node that is already running keeps its run: the settings it is
         // using are the ones that matter, and the ones saved here last time
         // would restart it on a whim. adoptDevice has shown its run instead.
+        // A viewer never pushes settings at all.
         remote::RemoteDevice* node = remoteDevice();
-        if (node != nullptr && node->nodeRunning()) {
+        if (node != nullptr && (node->nodeRunning() || node->readOnly())) {
             m_startupProfile.reset();
         }
 
@@ -751,12 +752,11 @@ void AppState::adoptDevice(std::unique_ptr<ISdrDevice> device) {
     // pressing Start then joins that run rather than replacing it.
     if (remote::RemoteDevice* node = remoteDevice()) {
         node->setFrameSink(&m_displayBus);
+        m_remoteStateSerial = node->stateSerial();
+        m_remoteShown.reset();
         if (const std::optional<Profile> running = node->nodeProfile();
-            running && node->nodeRunning()) {
-            m_sweeping = running->sweeping;
-            m_sweepPlan = running->sweepPlan;
-            m_pipelineConfig = running->pipeline;
-            m_correctionSettings = running->corrections;
+            running && (node->nodeRunning() || node->readOnly())) {
+            showNodeRun(*running);
         }
     }
 
@@ -766,6 +766,14 @@ void AppState::adoptDevice(std::unique_ptr<ISdrDevice> device) {
                                        .serial = info.serial});
 
     loadCalibration();
+}
+
+void AppState::showNodeRun(const Profile& run) {
+    m_sweeping = run.sweeping;
+    m_sweepPlan = run.sweepPlan;
+    m_pipelineConfig = run.pipeline;
+    m_correctionSettings = run.corrections;
+    m_remoteShown = run;
 }
 
 void AppState::releaseRemote() {
@@ -808,6 +816,13 @@ namespace {
 Status AppState::startRemote(remote::RemoteDevice& node) {
     m_telemetry.reset();
     m_traces.clear();
+
+    // A viewer starts watching the node's run, whatever was set up here.
+    if (node.readOnly()) {
+        if (const std::optional<Profile> nodeRun = node.nodeProfile()) {
+            showNodeRun(*nodeRun);
+        }
+    }
 
     // Planned here as well as on the node, for the panel's sake: the schedule,
     // the FFT size and the predicted pass time all come from the local engine.
@@ -856,6 +871,39 @@ void AppState::pollRemote() {
             m_toasts.warning(std::move(message), now);
         } else {
             m_toasts.info(std::move(message), now);
+        }
+    }
+
+    // A viewer shows the node's run, not one of its own: when the node says
+    // something new about itself, the controller may have changed the range,
+    // the resolution or the corrections -- or this side asked for a change the
+    // node did not make. Either way what is on screen goes back to the node's.
+    if (!node->readOnly()) {
+        return;
+    }
+    const std::uint64_t serial = node->stateSerial();
+    if (serial == m_remoteStateSerial) {
+        return;
+    }
+    m_remoteStateSerial = serial;
+    const std::optional<Profile> nodeRun = node->nodeProfile();
+    if (!nodeRun) {
+        return;
+    }
+    // Restarted here only for a run that differs from the one last shown, so
+    // traces and the kept session begin again on the new grid, as they do when
+    // this side changes a range. Stop and start are a detach and an attach to
+    // a viewer; the node is not touched. Compared with what the node said
+    // before, not with this side's plan, which its own planner may have
+    // rounded differently.
+    const bool restartHere = running() && !(m_remoteShown && sameRun(*nodeRun, *m_remoteShown));
+    if (restartHere) {
+        stop();
+    }
+    showNodeRun(*nodeRun);
+    if (restartHere) {
+        if (auto started = start(); !started) {
+            logWarn("app", "{}", started.error().describe());
         }
     }
 }

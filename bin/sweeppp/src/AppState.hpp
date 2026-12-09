@@ -714,6 +714,8 @@ private:
     /// node. Called on every path that lets go of a device -- closing,
     /// switching, quitting -- so only an explicit Stop stops a field node.
     void releaseRemote();
+    /// Shows a node's run as this application's own settings.
+    void showNodeRun(const Profile& run);
 
     /// Starts, or attaches to, the node's run. The remote half of start().
     [[nodiscard]] Status startRemote(remote::RemoteDevice& node);
@@ -746,6 +748,10 @@ private:
     /// Held from `initialise` until the startup lands, because the parameters
     /// and the sweep plan it carries are applied to the device that arrives.
     std::optional<Profile> m_startupProfile;
+    /// The node state a viewer last followed; see pollRemote.
+    std::uint64_t m_remoteStateSerial = 0;
+    /// The node's run as last shown here.
+    std::optional<Profile> m_remoteShown;
 
     // ---- corrections ------------------------------------------------------
 

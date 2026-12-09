@@ -40,6 +40,15 @@ TEST_CASE("remote: endpoints parse with and without port and token") {
     CHECK(v6->host == "fd7a::1");
     CHECK(v6->port == 7400);
 
+    CHECK_FALSE(full->watch);
+
+    auto watch = parseEndpoint("watch:s3cret@100.64.0.7");
+    REQUIRE(watch);
+    CHECK(watch->watch);
+    CHECK(watch->host == "100.64.0.7");
+    CHECK(watch->token == "s3cret");
+    CHECK(parseEndpoint("watch:tcp:node.local")->watch);
+
     CHECK_FALSE(parseEndpoint(""));
     CHECK_FALSE(parseEndpoint("host:99999"));
     CHECK_FALSE(parseEndpoint("host:http"));
@@ -232,10 +241,12 @@ private:
 /// A server on loopback running the synthetic radio, served from a thread.
 class TestNode {
 public:
-    explicit TestNode(std::uint16_t port) {
+    explicit TestNode(std::uint16_t port, std::string watchToken = {}, std::size_t maxViewers = 8) {
         ServerOptions options;
         options.port = port;
         options.token = "s3cret";
+        options.watchToken = std::move(watchToken);
+        options.maxViewers = maxViewers;
         options.deviceSpecifier = "synthetic";
         options.fftBackend = "reference";
         options.autostart = true;
@@ -365,5 +376,131 @@ TEST_CASE("remote: a node streams its sweep to a client, end to end") {
         std::this_thread::sleep_for(300ms);
         CHECK_FALSE(node.server().running());
         (*device)->setFrameSink(nullptr);
+    }
+}
+
+namespace {
+
+/// Whether the node dropped this client since the last look.
+[[nodiscard]] bool lostItsLink(RemoteDevice& device) {
+    bool lost = false;
+    for (const auto& [level, message] : device.takeNotices()) {
+        lost = lost || message.contains("lost");
+    }
+    return lost;
+}
+
+} // namespace
+
+TEST_CASE("remote: one controller drives a node while viewers watch it read-only") {
+    registerReferenceFftBackend();
+    registerBuiltinSdrDevices();
+
+    const std::uint16_t port = testPort();
+
+    SUBCASE("a viewer joins without displacing the controller, and can change nothing") {
+        TestNode node(port);
+        REQUIRE_MESSAGE(node.opened(), node.opened().error().describe());
+
+        auto controller = RemoteDevice::connect(std::format("s3cret@127.0.0.1:{}", port));
+        REQUIRE_MESSAGE(controller, controller.error().describe());
+        CHECK_FALSE((*controller)->readOnly());
+
+        auto viewer = RemoteDevice::connect(std::format("watch:s3cret@127.0.0.1:{}", port));
+        REQUIRE_MESSAGE(viewer, viewer.error().describe());
+        CHECK((*viewer)->readOnly());
+        auto second = RemoteDevice::connect(std::format("watch:s3cret@127.0.0.1:{}", port));
+        REQUIRE_MESSAGE(second, second.error().describe());
+
+        FrameBus bus;
+        Collector collector;
+        bus.subscribe(&collector);
+        (*viewer)->setFrameSink(&bus);
+        // Its own stream is the viewer's to set; the radio is not.
+        CHECK((*viewer)->setParameter("link_max_fps", SdrValue{20.0}));
+        const std::span<const SdrParameter> parameters = (*viewer)->parameters();
+        const auto radioSetting = std::ranges::find_if(parameters, [](const SdrParameter& p) {
+            return !p.key.starts_with("link_") && p.key != "sample_rate";
+        });
+        REQUIRE(radioSetting != parameters.end());
+        CHECK(radioSetting->readOnly);
+        const Status refused =
+            (*viewer)->setParameter(radioSetting->key, radioSetting->defaultValue);
+        REQUIRE_FALSE(refused);
+        CHECK(refused.error().code() == ErrorCode::PermissionDenied);
+
+        // A run asked for by a viewer only attaches it: the node stays on 88 MHz.
+        Profile elsewhere;
+        elsewhere.sweeping = true;
+        elsewhere.sweepPlan.segments = {SweepSegment{.startHz = 900e6, .stopHz = 950e6}};
+        elsewhere.sweepPlan.sampleRate = 20e6;
+        REQUIRE((*viewer)->run(elsewhere));
+        const SpectrumFramePtr watched = collector.waitForPass(8s, 88e6);
+        REQUIRE(watched != nullptr);
+        CHECK(collector.waitForPass(500ms, 900e6) == nullptr);
+
+        // The controller was not dropped by either viewer arriving.
+        std::this_thread::sleep_for(300ms);
+        CHECK((*controller)->connected());
+        CHECK_FALSE(lostItsLink(**controller));
+
+        // What the controller does, the viewer is told and shown.
+        const std::uint64_t serialBefore = (*viewer)->stateSerial();
+        Profile run;
+        run.sweeping = true;
+        run.sweepPlan.segments = {SweepSegment{.startHz = 400e6, .stopHz = 450e6}};
+        run.sweepPlan.sampleRate = 20e6;
+        REQUIRE((*controller)->run(run));
+        const SpectrumFramePtr moved = collector.waitForPass(8s, 400e6);
+        REQUIRE(moved != nullptr);
+        CHECK((*viewer)->stateSerial() != serialBefore);
+        const std::optional<Profile> told = (*viewer)->nodeProfile();
+        REQUIRE(told);
+        REQUIRE_FALSE(told->sweepPlan.segments.empty());
+        CHECK(told->sweepPlan.segments.front().startHz == doctest::Approx(400e6).epsilon(0.02));
+
+        // A viewer's Stop ends its own stream, not the node's run.
+        (*viewer)->stopRun();
+        std::this_thread::sleep_for(300ms);
+        CHECK(node.server().running());
+
+        // A new controller leaves the viewers where they are. The first one is
+        // gone before it arrives: a displaced client reconnects, and two
+        // controllers would take the node from each other in turn.
+        controller->reset();
+        auto usurper = RemoteDevice::connect(std::format("s3cret@127.0.0.1:{}", port));
+        REQUIRE_MESSAGE(usurper, usurper.error().describe());
+        std::this_thread::sleep_for(300ms);
+        CHECK((*second)->connected());
+        CHECK_FALSE(lostItsLink(**second));
+
+        // And the controller's Stop is still a stop.
+        (*usurper)->stopRun();
+        std::this_thread::sleep_for(300ms);
+        CHECK_FALSE(node.server().running());
+        (*viewer)->setFrameSink(nullptr);
+    }
+
+    SUBCASE("the watch token makes a viewer of whoever presents it") {
+        TestNode node(port, "look-only", 1);
+        REQUIRE_MESSAGE(node.opened(), node.opened().error().describe());
+
+        // Asked for nothing in particular, and so for control; given watch.
+        auto viewer = RemoteDevice::connect(std::format("look-only@127.0.0.1:{}", port));
+        REQUIRE_MESSAGE(viewer, viewer.error().describe());
+        CHECK((*viewer)->readOnly());
+        (*viewer)->stopRun();
+        std::this_thread::sleep_for(300ms);
+        CHECK(node.server().running());
+
+        // One viewer was this node's limit.
+        auto oneTooMany = RemoteDevice::connect(std::format("watch:s3cret@127.0.0.1:{}", port));
+        REQUIRE_FALSE(oneTooMany);
+        CHECK(oneTooMany.error().code() == ErrorCode::PermissionDenied);
+
+        // The node's own token still controls.
+        auto controller = RemoteDevice::connect(std::format("s3cret@127.0.0.1:{}", port));
+        REQUIRE_MESSAGE(controller, controller.error().describe());
+        CHECK_FALSE((*controller)->readOnly());
     }
 }

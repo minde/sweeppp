@@ -195,6 +195,8 @@ public:
 
     [[nodiscard]] bool alive() const noexcept { return m_alive.load(); }
     [[nodiscard]] bool authenticated() const noexcept { return m_authenticated.load(); }
+    /// Read-only: receives the stream, drives nothing. Settled by the handshake.
+    [[nodiscard]] bool viewer() const noexcept { return m_viewer.load(); }
     [[nodiscard]] const std::string& peer() const noexcept { return m_peer; }
 
     void send(const Message& message) {
@@ -272,14 +274,29 @@ private:
         const auto protocol = (*hello)["protocol"].value_or(std::int64_t{0});
         const std::string token = (*hello)["token"].value_or(std::string{});
         const std::string client = (*hello)["client"].value_or(std::string{"unknown client"});
+        const std::string asked = (*hello)["role"].value_or(std::string{kRoleControl});
+        const ServerOptions& options = m_server.m_options;
+
+        // The watch token makes a viewer of whoever presents it, whatever it
+        // asked to be: that is what lets it be handed out. The node's own
+        // token lets its holder choose.
+        const bool watchToken =
+            !options.watchToken.empty() && tokensMatch(options.watchToken, token);
+        const bool viewer = watchToken || asked == kRoleWatch;
 
         std::string reason;
-        if (protocol != kProtocolVersion) {
+        if (protocol < kOldestProtocolVersion || protocol > kProtocolVersion) {
             reason = std::format("this server speaks protocol {}, the client {}", kProtocolVersion,
                                  protocol);
-        } else if (!m_server.m_options.token.empty() &&
-                   !tokensMatch(m_server.m_options.token, token)) {
+        } else if (!watchToken && !options.token.empty() && !tokensMatch(options.token, token)) {
             reason = "wrong token";
+        } else if (asked != kRoleControl && asked != kRoleWatch) {
+            reason = std::format("unknown role '{}'", asked);
+        } else if (viewer && options.maxViewers == 0) {
+            reason = "this node takes no viewers";
+        } else if (viewer && m_server.viewerCount() >= options.maxViewers) {
+            reason = std::format("the node already has {} viewers, its limit (--max-viewers)",
+                                 options.maxViewers);
         }
         if (!reason.empty()) {
             logWarn("remote", "refused {} ({}): {}", m_peer, client, reason);
@@ -288,13 +305,17 @@ private:
             return false;
         }
 
-        logInfo("remote", "{} connected ({})", m_peer, client);
+        logInfo("remote", "{} connected as {} ({})", m_peer, viewer ? "a viewer" : "the controller",
+                client);
+        m_viewer.store(viewer);
         m_authenticated.store(true);
 
         // Bounds how far behind a slow link can fall; see limitUnsentBytes.
         m_connection->limitUnsentBytes(16 * 1024);
 
-        send(tomlMessage(MessageType::Welcome, m_server.welcomeTable()));
+        ::toml::table welcome = m_server.welcomeTable();
+        welcome.insert_or_assign("role", std::string(viewer ? kRoleWatch : kRoleControl));
+        send(tomlMessage(MessageType::Welcome, welcome));
         sendState();
         return true;
     }
@@ -354,6 +375,17 @@ private:
             return;
         }
 
+        // Everything below drives the node, which a viewer does not. A warning
+        // rather than an error -- the client takes an error to mean its stream
+        // is not running -- and the state again, so a client that showed the
+        // change it asked for goes back to what the node is really doing.
+        if (m_viewer.load() && (op == "run" || op == "stop" || op == "set")) {
+            notice("warning",
+                   std::format("this connection is read-only; the node ignored '{}'", op));
+            sendState();
+            return;
+        }
+
         if (op == "run") {
             const auto* profileTable = control["profile"].as_table();
             if (profileTable == nullptr) {
@@ -371,7 +403,8 @@ private:
                 notice("error", applied.error().describe());
             }
             resync();
-            sendState();
+            // To everyone: the viewers follow what the controller did.
+            m_server.broadcastState();
             return;
         }
 
@@ -381,7 +414,7 @@ private:
                 m_server.stopLocked();
             }
             m_server.persistRun();
-            sendState();
+            m_server.broadcastState();
             return;
         }
 
@@ -402,7 +435,7 @@ private:
                 notice("warning", applied.error().describe());
             }
             m_server.persistRun();
-            sendState();
+            m_server.broadcastState();
             return;
         }
 
@@ -647,6 +680,7 @@ private:
     std::string m_peer;
     std::atomic<bool> m_alive{true};
     std::atomic<bool> m_authenticated{false};
+    std::atomic<bool> m_viewer{false};
     std::atomic<bool> m_streaming{false};
     std::atomic<bool> m_resync{true};
     /// Frames sent and not yet acknowledged; see kFramesInFlight.
@@ -1224,6 +1258,9 @@ void Server::persistRun() {
 
 ::toml::table Server::telemetryTable() {
     ::toml::table out;
+    // Before the engine's lock, never inside it: sessions take theirs first.
+    out.insert_or_assign("viewers", static_cast<std::int64_t>(viewerCount()));
+    out.insert_or_assign("controller", controllerConnected());
     const std::lock_guard lock(m_engineMutex);
     const TelemetrySnapshot& stats = m_telemetry.snapshot();
     out.insert_or_assign("running", m_running);
@@ -1249,15 +1286,37 @@ void Server::persistRun() {
 }
 
 void Server::adopt(std::shared_ptr<Session> session) {
+    // A viewer joins and displaces nobody. A controller takes the place of
+    // the one before it, and leaves the viewers alone.
+    if (session->viewer()) {
+        return;
+    }
     // Closed without a goodbye: the old link is most likely the dead one,
     // and a send on it could sit out the whole send timeout.
     const std::lock_guard lock(m_sessionsMutex);
     for (const auto& existing : m_sessions) {
-        if (existing != session && existing->authenticated() && existing->alive()) {
-            logInfo("remote", "{} replaces {}", session->peer(), existing->peer());
+        if (existing != session && existing->authenticated() && existing->alive() &&
+            !existing->viewer()) {
+            logInfo("remote", "{} replaces {} as the controller", session->peer(),
+                    existing->peer());
             existing->close();
         }
     }
+}
+
+std::size_t Server::viewerCount() const {
+    const std::lock_guard lock(m_sessionsMutex);
+    return static_cast<std::size_t>(
+        std::ranges::count_if(m_sessions, [](const std::shared_ptr<Session>& session) {
+            return session->authenticated() && session->alive() && session->viewer();
+        }));
+}
+
+bool Server::controllerConnected() const {
+    const std::lock_guard lock(m_sessionsMutex);
+    return std::ranges::any_of(m_sessions, [](const std::shared_ptr<Session>& session) {
+        return session->authenticated() && session->alive() && !session->viewer();
+    });
 }
 
 void Server::reapSessions() {
@@ -1338,7 +1397,10 @@ void Server::broadcastState() {
         sessions = m_sessions;
     }
     for (const auto& session : sessions) {
-        session->sendState();
+        // Not one still in its handshake: Welcome comes first.
+        if (session->authenticated()) {
+            session->sendState();
+        }
     }
 }
 

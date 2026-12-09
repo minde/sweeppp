@@ -343,6 +343,18 @@ Result<Options> parseArguments(int argc, char** argv) {
                 return std::unexpected(value.error());
             }
             options.token = *value;
+        } else if (argument == "--watch-token") {
+            auto value = stringValue();
+            if (!value) {
+                return std::unexpected(value.error());
+            }
+            options.watchToken = *value;
+        } else if (argument == "--max-viewers") {
+            auto value = intValue();
+            if (!value) {
+                return std::unexpected(value.error());
+            }
+            options.maxViewers = static_cast<std::size_t>(std::clamp<std::int64_t>(*value, 0, 64));
         } else if (argument == "--record-dir") {
             auto value = stringValue();
             if (!value) {
@@ -445,7 +457,8 @@ COMMANDS
   calibrate  Learn the receiver's floor and spurs. Disconnect the antenna first.
   record     Capture to a .sweeps session file, no GUI.
   serve      Run the radio here and serve the spectrum to a remote Sweep++.
-  watch      Connect to a serving node and print each pass it sends:
+  watch      Connect to a serving node, read-only, and print each pass it
+             sends. Does not disturb whoever is controlling it:
              sweeppp-cli watch [token@]host[:port] [--duration 30]
   doctor     Check this machine as a field node: radio, USB, CPU, overload,
              clock, disk, temperature, VPN. Stop the node service first.
@@ -501,6 +514,9 @@ SERVE
   --port <n>               default 7332
   --token <secret>         required for any non-loopback listener
   --allow-no-token         listen beyond loopback without one anyway
+  --watch-token <secret>   a second token that only lets its holder watch:
+                           the stream, and no control of the node
+  --max-viewers <n>        read-only clients served at once (default: 8; 0 = none)
   --record-dir <dir>       record every run there as .sweeps files
   --record-rotate <time>   start a new file this often (default: 1h; 0 = never)
   --record-bins <n>        bins per recorded line (default: 8192)

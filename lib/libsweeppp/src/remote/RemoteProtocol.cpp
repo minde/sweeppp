@@ -449,6 +449,10 @@ Result<std::unique_ptr<Connection>> Listener::accept(std::chrono::milliseconds t
 
 Result<Endpoint> parseEndpoint(std::string_view text) {
     Endpoint endpoint;
+    if (text.starts_with("watch:")) {
+        endpoint.watch = true;
+        text.remove_prefix(6);
+    }
     if (text.starts_with("tcp:")) {
         text.remove_prefix(4);
     }

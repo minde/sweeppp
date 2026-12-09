@@ -380,6 +380,30 @@ node.** It keeps sweeping and recording. Only an explicit Stop stops it. This
 is deliberate: a field node should not go quiet because your laptop went to
 sleep.
 
+**Several people on one node.** One client is the **controller**: it sets the
+range and the radio's settings, and starts and stops the node. Any number of
+others (8 by default, `--max-viewers`) can connect as **viewers**. A viewer gets
+the same spectrum and can change nothing on the node.
+
+- **Connecting as a viewer.** In **Connect to network device**, tick
+  **Read-only**. The saved address then starts with `watch:` instead of `tcp:`,
+  and you can type it that way too: `watch:TOKEN@100.101.102.103`.
+  `sweeppp-cli watch` always connects as a viewer.
+- **What a viewer sees.** The controller's range, resolution and corrections,
+  followed as they change. The radio's settings are shown greyed out. The
+  device panel's **Role** line says `viewer, read-only`; the controller's says
+  how many viewers are connected.
+- **What a viewer can still set.** Its own "Remote link" settings below, its
+  zoom, its own display and its own local recording. Start and Stop start and
+  stop the stream to that viewer only.
+- **A second controller still takes over** from the first, as before. Viewers
+  are left connected when that happens.
+- **A token that can only watch.** Start the node with `--watch-token <secret>`
+  as well as `--token`. Whoever connects with the watch token is a viewer,
+  whether they tick Read-only or not. Without it, a viewer uses the node's own
+  token, and read-only is a choice the client makes, not something the node
+  enforces.
+
 **Device panel → "Remote link".** These settings are local to the laptop and
 control what the node sends you:
 
@@ -500,6 +524,10 @@ oldest first, and never the one being written.
 
 - **Token.** Every client must present the node's token. A wrong token is
   refused at once. The token is compared in constant time.
+- **Watch token.** `--watch-token` is a second token that gives the stream and
+  no control. The node enforces it: `run`, `stop` and `set` from that
+  connection are ignored. It must differ from `--token`, and needs `--token`
+  set on any non-loopback listener.
 - **No token on an open listener is refused.** `serve` will not listen beyond
   loopback without `--token`, unless you explicitly add `--allow-no-token`.
 - **No encryption.** Frames and the token travel in clear text, so run the link
@@ -507,7 +535,7 @@ oldest first, and never the one being written.
 - **Where the token is stored.** The desktop keeps the address, token included,
   in its settings file (`~/.config/sweeppp/settings.toml`, under network
   devices).
-- **What a client can do.** Change the sweep, the analysis settings and the
+- **What a controller can do.** Change the sweep, the analysis settings and the
   radio's settings (including bias-T), and start and stop the node. It cannot
   read or delete files, or run commands.
 
@@ -526,6 +554,8 @@ sweeppp-cli serve [options]
 | `--port <n>` | `7332` | TCP port. |
 | `--token <secret>` | none | Required from clients. Mandatory unless listening on loopback. |
 | `--allow-no-token` | | Listen beyond loopback without a token anyway. |
+| `--watch-token <secret>` | none | A second token whose holder can only watch. |
+| `--max-viewers <n>` | `8` | Read-only clients served at once; a further one is refused. `0` takes none. |
 | `--autostart` | off | Start sweeping at launch instead of waiting for a client. |
 | `--watchdog <time>` | `20s` | Reopen the radio after this long without samples; `0` turns it off. If reopening keeps failing, exit with status 3. |
 | `--start`, `--stop`, `--rbw`, `--sample-rate`, `--average`, `--window`, `--fft-size`, `-p key=value`, `--no-dc-removal`, `--flatten`, `--spur-mask` | | The run to start with (same meaning as for `sweep`). With `--start`/`--stop` this overrides the kept run. |
@@ -557,12 +587,14 @@ sweeppp-cli serve --device hackrf --listen 0.0.0.0 --token s3cret
 sweeppp-cli watch [token@]host[:port] [--duration <time>] [--token <secret>]
 ```
 
-Connects, joins the node's run, and prints one line per completed pass: range,
+Connects as a viewer, joins the node's run, and prints one line per completed pass: range,
 bins, how much was measured, the strongest signal, the pass's **age** on
 arrival (how far behind live you are; needs both clocks in sync, which NTP
 does), and the link rate. It
-leaves the node exactly as it found it. Use it to check a link, or the node
-itself, without the desktop.
+leaves the node exactly as it found it, and does not disconnect a desktop that
+is controlling it. Use it to check a link, or the node itself, without the
+desktop. It needs a node that knows about viewers (protocol 3); an older node
+refuses it.
 
 ### `sweeppp-cli doctor`
 
@@ -598,20 +630,28 @@ binary.
 
 | Type | # | Direction | Payload |
 |---|---|---|---|
-| Hello | 1 | C → S | `protocol`, `token`, `client` |
-| Welcome | 2 | S → C | `device` (info table), `parameters` (array of parameter descriptions), `sample_rates`, `rx_ports`, `retune_settle`, `delivery_samples`, `native_format`, `compression`, `server`, `fft_backend` |
+| Hello | 1 | C → S | `protocol`, `token`, `client`, `role` (`control` or `watch`; `control` if absent) |
+| Welcome | 2 | S → C | `role` (the one given), `device` (info table), `parameters` (array of parameter descriptions), `sample_rates`, `rx_ports`, `retune_settle`, `delivery_samples`, `native_format`, `compression`, `server`, `fft_backend` |
 | Reject | 3 | S → C | `reason`; the server closes the connection |
 | Control | 4 | C → S | `op` plus arguments (below) |
 | State | 5 | S → C | `running`, `sweeping`, `error`, `profile` (the effective run as a profile table), `values` (current radio settings), `selected_rx_port`, `recording` |
 | Frame | 6 | S → C | binary, below |
 | Config | 7 | S → C | an acquisition config (centre, span, sample rate, FFT size, window, RBW, gains, ...) and its `generation` |
-| Telemetry | 8 | S → C | about 1 Hz: `running`, `measured_sps`, `drop_fraction`, `processed_fraction`, `passes`, `sweep_rate`, `coverage`, `predicted_pass_seconds`, `recording`, `recorded_bytes`, `health` |
+| Telemetry | 8 | S → C | about 1 Hz: `running`, `measured_sps`, `drop_fraction`, `processed_fraction`, `passes`, `sweep_rate`, `coverage`, `predicted_pass_seconds`, `recording`, `recorded_bytes`, `health`, `viewers`, `controller` |
 | Ping / Pong | 9 / 10 | both | empty; each side pings every 5 s |
 | Notice | 11 | S → C | `level` (`error`/`warning`/`info`), `message` |
 | Ack | 12 | C → S | empty; one per overview Frame received (flow control, below) |
 
 **Handshake.** The client sends Hello. The server answers Reject, or Welcome
 followed by State. Anything else within 10 s closes the connection.
+
+**Roles and versions.** The protocol is at version 3, which added roles. A node
+serves versions 2 and 3; a version 2 client is a controller. A controller sends
+2 in its Hello, since it uses nothing newer, so a new desktop still drives an
+older node. A viewer sends 3, and an older node refuses it rather than letting
+it displace the controller. A viewer may send `attach`, `detach` and `stream`.
+`run`, `stop` and `set` from a viewer get a warning Notice and the State again.
+After a controller's `run`, `stop` or `set`, every client is sent the State.
 
 **Control operations:**
 
@@ -704,7 +744,7 @@ This fork fills in those gaps, following the code's existing patterns.
 | File | What it is |
 |---|---|
 | `lib/libsweeppp/include/sweeppp/remote/RemoteProtocol.hpp`, `src/remote/RemoteProtocol.cpp` | The wire protocol: message framing, `Connection` (a blocking TCP socket with read deadlines, a send mutex, keepalive, send timeout and the unsent-bytes cap), `Listener`, endpoint parsing (`token@host:port`, IPv6), frame reduction (peak-keeping), quantisation, frame encode/decode (raw or delta+deflate, keyframe or patch), and TOML forms of the device info, parameters, receive ports and acquisition config. |
-| `lib/libsweeppp/include/sweeppp/remote/RemoteServer.hpp`, `src/remote/RemoteServer.cpp` | The node. It owns the radio, `Pipeline` and `SweepEngine`, wired as in the desktop's `AppState::start`. It also owns a `Tap` on the display bus that keeps the newest frame and pass, one `Session` per client (a reader thread for handshake and control, a sender thread for frames, telemetry and pings), the recorder with hourly rotation and size/age retention, flow control by frame acknowledgements, and the kept-run state file. Only one client is served at a time, and a newer one takes over. |
+| `lib/libsweeppp/include/sweeppp/remote/RemoteServer.hpp`, `src/remote/RemoteServer.cpp` | The node. It owns the radio, `Pipeline` and `SweepEngine`, wired as in the desktop's `AppState::start`. It also owns a `Tap` on the display bus that keeps the newest frame and pass, one `Session` per client (a reader thread for handshake and control, a sender thread for frames, telemetry and pings), the recorder with hourly rotation and size/age retention, flow control by frame acknowledgements, and the kept-run state file. One controller is served at a time, and a newer one takes over; viewers are served alongside it, up to `maxViewers`. |
 | `lib/libsweeppp/include/sweeppp/remote/RemoteDevice.hpp`, `src/remote/RemoteDevice.cpp` | The desktop side: an `ISdrDevice` named `remote`, plus its factory (`registerRemoteDriver()`). It describes the node's radio, forwards settings, adds the four "Remote link" settings, reports link health through `healthReadings()`, decodes frames (keeping the patched grid) and publishes them onto a `FrameBus`. A thread keeps the link up and reconnects with backoff, resuming the run afterwards. |
 | `tests/test_remote.cpp` | Tests: endpoint parsing, peak reduction and cropping, frame round-trips (raw/compressed, keyframe/patch, refusing an out-of-bounds patch), profile ↔ table round-trip, and an end-to-end test: a real `Server` on loopback with the synthetic radio, a `RemoteDevice` connecting, a wrong token refused, frames arriving with the right range, a new run moving the stream, detach leaving the node running, and stop stopping it. |
 | `packaging/systemd/sweeppp-node.service`, `sweeppp-node.env` | Runs the node at boot with restart-on-failure and a clean SIGINT stop (so recordings close with their index). |
@@ -751,8 +791,9 @@ This fork fills in those gaps, following the code's existing patterns.
   complete data, and the node's own recording is the complete record.
 - **The node keeps running; the desktop is a viewer and controller.** Only an
   explicit Stop stops it. Disconnects, crashes and closing the app do not.
-- **Newest client wins.** On a flaky link a stale half-open connection is more
-  likely than an intruder holding the token.
+- **Newest controller wins.** On a flaky link a stale half-open connection is
+  more likely than an intruder holding the token. Viewers never displace
+  anyone, so they are not subject to this.
 
 ## 13. Testing that was done
 
@@ -823,5 +864,9 @@ This fork fills in those gaps, following the code's existing patterns.
   node's disk that the desktop cannot see or edit.
 - **Desktop performance graphs** (FFT load, USB link) show the desktop's idle
   pipeline. The node's equivalents are in the device panel's health readings.
-- **One controller at a time.** A second desktop takes over rather than
-  watching alongside.
+- **One controller at a time.** A second desktop that is not connected
+  read-only takes over. The displaced desktop reconnects and takes it back, so
+  two controllers left open keep displacing each other; connect all but one
+  read-only.
+- **A viewer of a stopped node waits.** Its Start arms the stream, and frames
+  arrive once the controller starts the node.

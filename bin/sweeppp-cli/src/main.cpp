@@ -1483,10 +1483,26 @@ int runServe(const Options& options) {
         return 1;
     }
 
+    if (!options.watchToken.empty() && options.watchToken == options.token) {
+        std::println(stderr, "sweeppp-cli: --watch-token must differ from --token, or nobody "
+                             "could control the node.");
+        return 1;
+    }
+    if (!options.watchToken.empty() && options.token.empty() &&
+        !isLoopback(options.listenAddress)) {
+        std::println(stderr,
+                     "sweeppp-cli: --watch-token without --token would leave control of "
+                     "the node open to anyone who can reach {}. Give a --token as well.",
+                     options.listenAddress);
+        return 1;
+    }
+
     remote::ServerOptions serverOptions;
     serverOptions.listenAddress = options.listenAddress;
     serverOptions.port = options.port;
     serverOptions.token = options.token;
+    serverOptions.watchToken = options.watchToken;
+    serverOptions.maxViewers = options.maxViewers;
     serverOptions.deviceSpecifier = options.device;
     serverOptions.fftBackend = options.fftBackend;
     serverOptions.autostart = options.autostart;
@@ -1975,12 +1991,17 @@ int runWatch(const Options& options) {
         address = options.token + "@" + address;
     }
 
+    // As a viewer: watching must not take the node from whoever is driving it.
+    if (!address.starts_with("watch:")) {
+        address = "watch:" + address;
+    }
+
     auto device = remote::RemoteDevice::connect(address);
     if (!device) {
         std::println(stderr, "sweeppp-cli: {}", device.error().describe());
         return 1;
     }
-    std::println("connected: {}  node {}", (*device)->info().label,
+    std::println("connected read-only: {}  node {}", (*device)->info().label,
                  (*device)->nodeRunning() ? "running" : "stopped");
 
     FrameBus bus;
