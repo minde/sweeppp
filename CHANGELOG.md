@@ -13,6 +13,8 @@ What changed in each release of Sweep++. The app shows the new entries as
 - **Watching a node together.** Tick Read-only when connecting to a Sweep++
   node to watch it without taking it from whoever is controlling it. Several
   viewers can watch at once.
+- **Several ranges from the command line.** `sweeppp-cli sweep`, `calibrate`
+  and `serve` take `--range 850M-940M`, repeated once per range.
 
 ![Saved network devices in the device chooser](resources/whats-new/network-devices.png)
 

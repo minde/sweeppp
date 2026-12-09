@@ -64,6 +64,16 @@ struct Options {
     double stopHz = 0.0;
     double rbwHz = 0.0;
 
+    /// One range to sweep, in Hz.
+    struct Range {
+        double startHz = 0.0;
+        double stopHz = 0.0;
+    };
+    /// Every range to sweep: each `--range`, or the one `--start`/`--stop`
+    /// describe. Empty means a fixed tune. One sweep covers them all and
+    /// skips the gaps between them.
+    std::vector<Range> ranges;
+
     std::string throttle = "auto";
     std::uint32_t everyNth = 1;
 

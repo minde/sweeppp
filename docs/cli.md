@@ -86,6 +86,7 @@ Options can be written as `--option value` or `--option=value`. A word with no
 |------------------|----------------------------------------------------------------------|
 | `--start <freq>` | Sweep start. With `--stop`, sweeps instead of staying on `--center`. |
 | `--stop <freq>`  | Sweep stop.                                                          |
+| `--range <from>-<to>` | A range to sweep, such as `850M-940M`. Repeat it to sweep several ranges in one pass; the gaps between them are skipped. Use it in place of `--start`/`--stop`. |
 | `--rbw <freq>`   | Target resolution bandwidth. Sets the FFT size.                      |
 
 **Analysis**
@@ -161,6 +162,9 @@ Writes the spectrum as CSV.
 
 - **With `--start` and `--stop`** it sweeps the range, and writes one row per
   completed pass.
+- **With `--range`, once or several times,** it sweeps those ranges in one
+  pass. A row then runs from the lowest start to the highest stop, and the
+  bins in the gaps hold the "not measured" value.
 - **Without them** it stays on `--center` and writes a row per frame.
 
 ```sh
@@ -209,8 +213,9 @@ make sweep ARGS="--start 88M --stop 108M --rbw 10k"
 Learns what the receiver shows with no antenna connected, and writes it to the
 radio's calibration file under the config folder (or `--calibration <file>`).
 
-- **With `--start` and `--stop`** it sweeps: one pass for the floor and the
-  LO-offset spurs, then eight more through them for spurs at fixed frequencies.
+- **With `--start` and `--stop`, or `--range`,** it sweeps: one pass for the
+  floor and the LO-offset spurs, then eight more through them for spurs at
+  fixed frequencies.
 - **Without them** it stays on `--center` for 200 frames.
 
 Takes the same source and analysis options as `sweep`. Use the sample rate,

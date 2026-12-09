@@ -53,6 +53,29 @@ namespace {
 using namespace sweeppp;
 using namespace sweeppp::cli;
 
+/// The ranges the command line asked for, as a plan's segments. Through
+/// addSegment, so ranges that overlap or touch become one rather than a plan
+/// the engine refuses.
+void addRanges(SweepPlan& plan, const Options& options) {
+    plan.segments.clear();
+    for (const Options::Range& range : options.ranges) {
+        plan.addSegment(SweepSegment{.startHz = range.startHz, .stopHz = range.stopHz});
+    }
+}
+
+/// "850 MHz to 940 MHz, 2 GHz to 2.5 GHz"
+[[nodiscard]] std::string describeRanges(const SweepPlan& plan) {
+    std::string out;
+    for (const SweepSegment& segment : plan.segments) {
+        if (!out.empty()) {
+            out += ", ";
+        }
+        out += std::format("{} to {}", toml_util::formatFrequencyShort(segment.startHz),
+                           toml_util::formatFrequencyShort(segment.stopHz));
+    }
+    return out;
+}
+
 std::atomic<bool> g_interrupted{false};
 
 void handleInterrupt(int) {
@@ -614,7 +637,7 @@ int runSweep(const Options& options) {
     }
 
     // --start with --stop means sweep; anything else is a fixed tune.
-    const bool sweeping = options.startHz > 0.0 && options.stopHz > options.startHz;
+    const bool sweeping = !options.ranges.empty();
 
     std::uint32_t fftSize = options.fftSize;
     if (!sweeping && options.rbwHz > 0.0) {
@@ -636,7 +659,7 @@ int runSweep(const Options& options) {
     if (sweeping) {
         SweepPlan plan;
         plan.name = "cli";
-        plan.segments = {SweepSegment{.startHz = options.startHz, .stopHz = options.stopHz}};
+        addRanges(plan, options);
         plan.applyMode(SweepMode::Fast);
         plan.sampleRate = options.sampleRate;
         plan.window = *window;
@@ -820,10 +843,9 @@ int runSweep(const Options& options) {
             const SweepSchedule& schedule = sweepEngine->schedule();
             std::println(
                 stderr,
-                "sweeping {} to {} in {} steps of {} S/s, {} point {} window "
+                "sweeping {} in {} steps of {} S/s, {} point {} window "
                 "({} RBW), ~{} per pass ({} MHz/s, {:.0f}% retune), for {}",
-                toml_util::formatFrequencyShort(options.startHz),
-                toml_util::formatFrequencyShort(options.stopHz), schedule.steps.size(),
+                describeRanges(sweepEngine->plan()), schedule.steps.size(),
                 toml_util::formatFrequencyShort(sweepEngine->plan().sampleRate), schedule.fftSize,
                 toString(*window), toml_util::formatFrequencyShort(schedule.actualRbwHz),
                 formatDuration(schedule.estimatedPassSeconds),
@@ -1012,7 +1034,7 @@ int runCalibrate(const Options& options) {
         return 1;
     }
 
-    const bool sweeping = options.startHz > 0.0 && options.stopHz > options.startHz;
+    const bool sweeping = !options.ranges.empty();
 
     std::uint32_t fftSize = options.fftSize;
     if (!sweeping && options.rbwHz > 0.0) {
@@ -1030,7 +1052,7 @@ int runCalibrate(const Options& options) {
     if (sweeping) {
         SweepPlan plan;
         plan.name = "calibrate";
-        plan.segments = {SweepSegment{.startHz = options.startHz, .stopHz = options.stopHz}};
+        addRanges(plan, options);
         plan.applyMode(SweepMode::Fast);
         plan.sampleRate = options.sampleRate;
         plan.window = *window;
@@ -1129,11 +1151,10 @@ int runCalibrate(const Options& options) {
         const std::size_t absolutePasses = LearnParameters{}.absolutePasses;
         if (!options.quiet) {
             std::println(stderr,
-                         "calibrating {} to {} in {} steps: pass 1 of {}, floor and "
+                         "calibrating {} in {} steps: pass 1 of {}, floor and "
                          "LO-offset spurs",
-                         toml_util::formatFrequencyShort(options.startHz),
-                         toml_util::formatFrequencyShort(options.stopHz),
-                         sweepEngine->schedule().steps.size(), absolutePasses + 1);
+                         describeRanges(sweepEngine->plan()), sweepEngine->schedule().steps.size(),
+                         absolutePasses + 1);
         }
 
         // The engine starts at step 0, so its first completed pass is a whole
@@ -1427,10 +1448,10 @@ int runExtract(const Options& options) {
 Profile runFromOptions(const Options& options) {
     Profile run;
     run.name = "remote";
-    run.sweeping = options.startHz > 0.0 && options.stopHz > options.startHz;
+    run.sweeping = !options.ranges.empty();
     run.sweepPlan.name = "remote";
     if (run.sweeping) {
-        run.sweepPlan.segments = {SweepSegment{.startHz = options.startHz, .stopHz = options.stopHz}};
+        addRanges(run.sweepPlan, options);
         run.sweepPlan.applyMode(SweepMode::Fast);
     }
     run.sweepPlan.sampleRate = options.sampleRate;
@@ -1519,7 +1540,7 @@ int runServe(const Options& options) {
                                       ? Paths::instance().configDir() / "remote-server.toml"
                                       : std::filesystem::path(options.stateFile);
     }
-    const bool rangeGiven = options.startHz > 0.0 && options.stopHz > options.startHz;
+    const bool rangeGiven = !options.ranges.empty();
     if (rangeGiven) {
         serverOptions.initialRun = runFromOptions(options);
     }
@@ -1716,7 +1737,7 @@ int runDoctor(const Options& options) {
         serverOptions.fftBackend = options.fftBackend;
         serverOptions.autostart = true;
         serverOptions.watchdogSeconds = 0.0;
-        if (options.startHz > 0.0 && options.stopHz > options.startHz) {
+        if (!options.ranges.empty()) {
             serverOptions.initialRun = runFromOptions(options);
         }
 
