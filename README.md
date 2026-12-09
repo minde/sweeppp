@@ -2,6 +2,15 @@
 
 # Sweep++
 
+> **Credits.** Sweep++ was created by **Aurimas Niekis**
+> ([@aurimasniekis](https://github.com/aurimasniekis)). The original project
+> lives at [aurimasniekis/sweeppp](https://github.com/aurimasniekis/sweeppp) and
+> [sweeppp.app](https://sweeppp.app). Nearly everything here is that original work.
+>
+> This repository is a fork that adds [remote scanning](#what-this-fork-adds):
+> a field node next to the radio, viewed from a desktop over a slow link.
+> Please report problems with the fork here, not upstream.
+
 Sweep++ is a desktop app that turns a software-defined radio (SDR) into a
 wideband spectrum analyser. It sweeps across gigahertz of spectrum, shows what
 is on the air, names it, and records everything so you can scroll back later.
@@ -67,6 +76,29 @@ interface scaling, and saved profiles you can switch between.
 
 One click copies a PNG of the spectrum and waterfall to the clipboard.
 
+## What this fork adds
+
+- **Remote scanning.** `sweeppp-cli serve` runs the radio and the sweep on a
+  small computer next to the antenna and sends only the finished spectrum, so
+  a 4G or Starlink link is enough. In the desktop app the node shows up as a
+  radio (**Connect to network device → Sweep++ node**), with link health,
+  auto-reconnect and run resume. The node records every run and keeps going
+  when nobody is connected.
+- **Zoom detail.** When you zoom in, the node sends the visible window at up
+  to full resolution, without resetting the waterfall.
+- **Field hardening.** A radio watchdog reopens a radio that stops delivering
+  samples, and systemd integration (`Type=notify`, watchdog) restarts the node
+  if that fails.
+- **`sweeppp-cli doctor`** checks whether a machine is ready to be a field
+  node: radio, USB, sample flow, coverage, overload, clock, disk, temperature
+  and Tailscale, with suggested fixes.
+- **`sweeppp-cli watch`**, a terminal client for checking a node and its link.
+- Saved settings for a different radio are skipped quietly, and the sweep
+  editor keeps ranges within what the open radio can tune.
+
+[Remote scanning](docs/remote.md) covers setup, the protocol, bandwidth and
+every code change.
+
 ## Supported devices
 
 | Device                                    | Frequency range                                                             | Max sample rate                                           | Inputs                                  | Bias-T |
@@ -80,11 +112,17 @@ One click copies a PNG of the spectrum and waterfall to the clipboard.
 
 [Supported devices](docs/devices.md) has the full details for each one.
 
-Want another radio supported? Pull requests are welcome, see
-[plugin development](docs/plugin-development.md#writing-a-driver). Or, if you
-can lend or send the hardware, open an issue and I'll develop support for it.
+Want another radio supported? See
+[plugin development](docs/plugin-development.md#writing-a-driver). New drivers
+belong in the [original project](https://github.com/aurimasniekis/sweeppp),
+whose author offers to add support if you can lend or send the hardware.
 
 ## Getting Sweep++
+
+The packages below are the original project's releases and do not include
+this fork's remote scanning. To get the fork, see
+[Building from source](docs/build.md); [Remote scanning](docs/remote.md#53-build-sweep-on-the-node-ubuntu)
+walks through a build on an Ubuntu node.
 
 Downloads and install instructions are at [sweeppp.app](https://sweeppp.app).
 The [latest release](https://github.com/aurimasniekis/sweeppp/releases/latest)
@@ -170,6 +208,7 @@ off in **Menu → Plugins**, and install plugins from other people. See
 
 ## Licence
 
-Sweep++ is licensed under GPL-3.0-or-later ([`LICENSE`](LICENSE)). The library
+Sweep++ is © its contributors, chiefly Aurimas Niekis (see [`AUTHORS`](AUTHORS)),
+and licensed under GPL-3.0-or-later ([`LICENSE`](LICENSE)). The library
 that reads and writes `.sweeps` files is MIT, so anyone can read your
 recordings. [`THIRD_PARTY.md`](THIRD_PARTY.md) has the details.
