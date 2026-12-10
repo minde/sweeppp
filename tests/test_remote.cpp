@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "ReferenceFft.hpp"
+#include "RemoteFixtures.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -20,6 +21,7 @@
 
 using namespace sweeppp;
 using namespace sweeppp::remote;
+using namespace sweeppp::testing;
 using namespace std::chrono_literals;
 
 TEST_CASE("remote: endpoints parse with and without port and token") {
@@ -201,91 +203,6 @@ TEST_CASE("remote: saved settings of another radio are skipped, not forced on th
     CHECK(asDouble(*floor) == doctest::Approx(-90.0));
 }
 
-/// Collects frames from a bus for the end-to-end tests.
-class Collector final : public IFrameConsumer {
-public:
-    void onFrame(const SpectrumFramePtr& frame) noexcept override {
-        const std::lock_guard lock(m_mutex);
-        m_frames.push_back(frame);
-    }
-    [[nodiscard]] std::string_view consumerName() const noexcept override { return "collector"; }
-
-    [[nodiscard]] SpectrumFramePtr waitForPass(std::chrono::milliseconds timeout,
-                                               double startNearHz = 0.0) {
-        const auto deadline = std::chrono::steady_clock::now() + timeout;
-        while (std::chrono::steady_clock::now() < deadline) {
-            {
-                const std::lock_guard lock(m_mutex);
-                for (auto it = m_frames.rbegin(); it != m_frames.rend(); ++it) {
-                    if ((*it)->passComplete &&
-                        (startNearHz == 0.0 || std::abs((*it)->startHz - startNearHz) < 5e6)) {
-                        return *it;
-                    }
-                }
-            }
-            std::this_thread::sleep_for(20ms);
-        }
-        return nullptr;
-    }
-
-    [[nodiscard]] std::size_t count() {
-        const std::lock_guard lock(m_mutex);
-        return m_frames.size();
-    }
-
-private:
-    std::mutex m_mutex;
-    std::vector<SpectrumFramePtr> m_frames;
-};
-
-/// A server on loopback running the synthetic radio, served from a thread.
-class TestNode {
-public:
-    explicit TestNode(std::uint16_t port, std::string watchToken = {}, std::size_t maxViewers = 8) {
-        ServerOptions options;
-        options.port = port;
-        options.token = "s3cret";
-        options.watchToken = std::move(watchToken);
-        options.maxViewers = maxViewers;
-        options.deviceSpecifier = "synthetic";
-        options.fftBackend = "reference";
-        options.autostart = true;
-        Profile run;
-        run.sweeping = true;
-        run.sweepPlan.segments = {SweepSegment{.startHz = 88e6, .stopHz = 108e6}};
-        run.sweepPlan.sampleRate = 20e6;
-        run.sweepPlan.rbwHz = 50e3;
-        options.initialRun = run;
-        m_server = std::make_unique<Server>(std::move(options));
-        m_opened = m_server->open();
-        if (m_opened) {
-            m_thread = std::thread([this] { m_server->run(m_stop); });
-        }
-    }
-    ~TestNode() {
-        m_stop.store(true);
-        if (m_thread.joinable()) {
-            m_thread.join();
-        }
-    }
-    TestNode(const TestNode&) = delete;
-    TestNode& operator=(const TestNode&) = delete;
-
-    [[nodiscard]] const Status& opened() const noexcept { return m_opened; }
-    [[nodiscard]] Server& server() noexcept { return *m_server; }
-
-private:
-    std::unique_ptr<Server> m_server;
-    Status m_opened;
-    std::atomic<bool> m_stop{false};
-    std::thread m_thread;
-};
-
-std::uint16_t testPort() {
-    // Distinct per process, so parallel test runs do not collide.
-    return static_cast<std::uint16_t>(30000 + (::getpid() % 20000));
-}
-
 } // namespace
 
 TEST_CASE("remote: a node streams its sweep to a client, end to end") {
@@ -293,7 +210,14 @@ TEST_CASE("remote: a node streams its sweep to a client, end to end") {
     registerBuiltinSdrDevices();
 
     const std::uint16_t port = testPort();
-    TestNode node(port);
+    // A few milliseconds at each step. With none, a pass takes 3 ms, and a
+    // machine short of CPU (a sanitizer build on a shared runner) keeps up by
+    // skipping the same later steps of every pass: part of the range is then
+    // never measured, however long the test waits, and the checks below on
+    // what is measured have nothing to look at.
+    remote::ServerOptions options = TestNode::defaults(port);
+    options.initialRun->sweepPlan.dwellSeconds = 0.005;
+    TestNode node(std::move(options));
     REQUIRE_MESSAGE(node.opened(), node.opened().error().describe());
     CHECK(node.server().running());
 
@@ -318,7 +242,17 @@ TEST_CASE("remote: a node streams its sweep to a client, end to end") {
         (*device)->setParameter("link_max_fps", SdrValue{20.0}).value();
         REQUIRE((*device)->attach());
 
-        const SpectrumFramePtr pass = collector.waitForPass(8s, 88e6);
+        // A pass with levels in it. The first few of a run can be empty, and
+        // under a sanitizer, where the reference DFT is slower still, most are.
+        SpectrumFramePtr pass;
+        REQUIRE(waitUntil(30s, [&] {
+            pass = collector.waitForPass(8s, 88e6);
+            if (pass != nullptr && std::ranges::count_if(pass->binsDbfs, measured) > 0) {
+                return true;
+            }
+            collector.clear();
+            return false;
+        }));
         REQUIRE(pass != nullptr);
         CHECK(pass->startHz == doctest::Approx(88e6).epsilon(0.02));
         CHECK(pass->stopHz() == doctest::Approx(108e6).epsilon(0.02));
@@ -334,27 +268,62 @@ TEST_CASE("remote: a node streams its sweep to a client, end to end") {
         // own bins for that window. The published grid stays the same size.
         (*device)->setParameter("link_max_bins", SdrValue{std::int64_t{128}}).value();
         std::this_thread::sleep_for(1s);
-        const SpectrumFramePtr coarse = collector.waitForPass(8s, 88e6);
-        REQUIRE(coarse != nullptr);
-        const auto distinctNeighbours = [](const SpectrumFramePtr& f, double lowHz, double highHz) {
+        // Counted over as many passes as it takes for every bin of the window
+        // to have been measured once, not in one pass: on a starved machine (a
+        // sanitizer build on a shared runner) the pipeline skips steps to keep
+        // up, a single pass has holes in it, and two passes with holes cannot
+        // be compared.
+        std::size_t gridBins = 0;
+        const auto detailIn = [&](double lowHz, double highHz) {
+            std::vector<float> seen;
+            double startHz = 0.0;
+            double binWidthHz = 0.0;
+            collector.clear();
+            (void)waitUntil(40s, [&] {
+                const SpectrumFramePtr pass = collector.waitForPass(8s, 88e6);
+                collector.clear();
+                if (pass == nullptr) {
+                    return false;
+                }
+                if (seen.size() != pass->binsDbfs.size()) {
+                    seen.assign(pass->binsDbfs.size(), kUnmeasuredDbfs);
+                    startHz = pass->startHz;
+                    binWidthHz = pass->binWidthHz;
+                }
+                bool complete = true;
+                for (std::size_t i = 0; i < seen.size(); ++i) {
+                    if (measured(pass->binsDbfs[i])) {
+                        seen[i] = pass->binsDbfs[i];
+                    }
+                    const double hz = startHz + binWidthHz * static_cast<double>(i);
+                    complete = complete && (hz < lowHz || hz >= highHz || measured(seen[i]));
+                }
+                return complete;
+            });
+            gridBins = seen.size();
             int distinct = 0;
-            for (std::size_t i = 1; i < f->binsDbfs.size(); ++i) {
-                const double hz = f->startHz + f->binWidthHz * static_cast<double>(i);
-                if (hz >= lowHz && hz < highHz && f->binsDbfs[i] != f->binsDbfs[i - 1]) {
+            for (std::size_t i = 1; i < seen.size(); ++i) {
+                const double hz = startHz + binWidthHz * static_cast<double>(i);
+                if (hz >= lowHz && hz < highHz && seen[i] != seen[i - 1]) {
                     ++distinct;
                 }
             }
             return distinct;
         };
-        const int before = distinctNeighbours(coarse, 96e6, 100e6);
-        (*device)->setView(96e6, 100e6);
+        // The window is at the bottom of the range because that is the part a
+        // starved pipeline still measures: short of CPU it keeps the first
+        // steps of each pass and skips the rest.
+        const double lowHz = 88.5e6;
+        const double highHz = 91.5e6;
+        const int before = detailIn(lowHz, highHz);
+        const std::size_t coarseBins = gridBins;
+        REQUIRE(before > 0);
+        (*device)->setView(lowHz, highHz);
         std::this_thread::sleep_for(1500ms);
-        const SpectrumFramePtr zoomed = collector.waitForPass(8s, 88e6);
-        REQUIRE(zoomed != nullptr);
-        CHECK(zoomed->binCount() == coarse->binCount());
-        const int after = distinctNeighbours(zoomed, 96e6, 100e6);
+        const int after = detailIn(lowHz, highHz);
         INFO("distinct neighbours in the window: before ", before, ", after ", after);
         CHECK(after > before * 2);
+        CHECK(gridBins == coarseBins);
         (*device)->setView(0.0, 0.0);
 
         // A new run moves the node, and the stream with it.
@@ -378,19 +347,6 @@ TEST_CASE("remote: a node streams its sweep to a client, end to end") {
         (*device)->setFrameSink(nullptr);
     }
 }
-
-namespace {
-
-/// Whether the node dropped this client since the last look.
-[[nodiscard]] bool lostItsLink(RemoteDevice& device) {
-    bool lost = false;
-    for (const auto& [level, message] : device.takeNotices()) {
-        lost = lost || message.contains("lost");
-    }
-    return lost;
-}
-
-} // namespace
 
 TEST_CASE("remote: one controller drives a node while viewers watch it read-only") {
     registerReferenceFftBackend();
@@ -453,7 +409,9 @@ TEST_CASE("remote: one controller drives a node while viewers watch it read-only
         REQUIRE((*controller)->run(run));
         const SpectrumFramePtr moved = collector.waitForPass(8s, 400e6);
         REQUIRE(moved != nullptr);
-        CHECK((*viewer)->stateSerial() != serialBefore);
+        // The frames and the State telling of the change come separately, in
+        // either order.
+        CHECK(waitUntil(10s, [&] { return (*viewer)->stateSerial() != serialBefore; }));
         const std::optional<Profile> told = (*viewer)->nodeProfile();
         REQUIRE(told);
         REQUIRE_FALSE(told->sweepPlan.segments.empty());
@@ -464,9 +422,7 @@ TEST_CASE("remote: one controller drives a node while viewers watch it read-only
         std::this_thread::sleep_for(300ms);
         CHECK(node.server().running());
 
-        // A new controller leaves the viewers where they are. The first one is
-        // gone before it arrives: a displaced client reconnects, and two
-        // controllers would take the node from each other in turn.
+        // A new controller leaves the viewers where they are.
         controller->reset();
         auto usurper = RemoteDevice::connect(std::format("s3cret@127.0.0.1:{}", port));
         REQUIRE_MESSAGE(usurper, usurper.error().describe());
@@ -479,6 +435,90 @@ TEST_CASE("remote: one controller drives a node while viewers watch it read-only
         std::this_thread::sleep_for(300ms);
         CHECK_FALSE(node.server().running());
         (*viewer)->setFrameSink(nullptr);
+    }
+
+    SUBCASE("a second controller takes control, and the first watches from then on") {
+        std::optional<TestNode> node(std::in_place, port);
+        REQUIRE_MESSAGE(node->opened(), node->opened().error().describe());
+
+        auto first = RemoteDevice::connect(std::format("s3cret@127.0.0.1:{}", port));
+        REQUIRE_MESSAGE(first, first.error().describe());
+        CHECK_FALSE((*first)->readOnly());
+        (void)(*first)->takeNotices();
+
+        auto second = RemoteDevice::connect(std::format("s3cret@127.0.0.1:{}", port));
+        REQUIRE_MESSAGE(second, second.error().describe());
+        CHECK_FALSE((*second)->readOnly());
+
+        // The first is told, and is neither dropped nor left in control.
+        REQUIRE(waitUntil(5s, [&] { return (*first)->readOnly(); }));
+        CHECK((*first)->connected());
+        bool told = false;
+        bool lost = false;
+        REQUIRE(waitUntil(3s, [&] {
+            for (const auto& [level, message] : (*first)->takeNotices()) {
+                told = told || message.contains("took control");
+                lost = lost || message.contains("lost");
+            }
+            return told;
+        }));
+        CHECK_FALSE(lost);
+        const std::span<const SdrParameter> parameters = (*first)->parameters();
+        const auto radioSetting = std::ranges::find_if(parameters, [](const SdrParameter& p) {
+            return !p.key.starts_with("link_") && p.key != "sample_rate";
+        });
+        REQUIRE(radioSetting != parameters.end());
+        CHECK(radioSetting->readOnly);
+
+        // Its Stop no longer stops the node, and the second's control holds:
+        // nothing hands the node back while both stay open.
+        (*first)->stopRun();
+        std::this_thread::sleep_for(1500ms);
+        CHECK(node->server().running());
+        CHECK((*second)->connected());
+        CHECK_FALSE((*second)->readOnly());
+        CHECK_FALSE(lostItsLink(**second));
+
+        // Across a lost link too. The node restarts, both reconnect, and the
+        // first comes back as the viewer it was made.
+        node.reset();
+        REQUIRE(waitUntil(5s, [&] { return !(*first)->connected() && !(*second)->connected(); }));
+        node.emplace(port);
+        REQUIRE_MESSAGE(node->opened(), node->opened().error().describe());
+        REQUIRE(waitUntil(20s, [&] { return (*first)->connected() && (*second)->connected(); }));
+        std::this_thread::sleep_for(1500ms);
+        CHECK((*first)->connected());
+        CHECK((*first)->readOnly());
+        CHECK((*second)->connected());
+        CHECK_FALSE((*second)->readOnly());
+    }
+
+    SUBCASE("a node that takes no viewers shows a displaced controller out for good") {
+        TestNode node(port, {}, 0);
+        REQUIRE_MESSAGE(node.opened(), node.opened().error().describe());
+
+        auto first = RemoteDevice::connect(std::format("s3cret@127.0.0.1:{}", port));
+        REQUIRE_MESSAGE(first, first.error().describe());
+        auto second = RemoteDevice::connect(std::format("s3cret@127.0.0.1:{}", port));
+        REQUIRE_MESSAGE(second, second.error().describe());
+
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while ((*first)->connected() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(20ms);
+        }
+        REQUIRE_FALSE((*first)->connected());
+        bool refused = false;
+        for (const auto& [level, message] : (*first)->takeNotices()) {
+            refused = refused || message.contains("took control");
+        }
+        CHECK(refused);
+
+        // It does not come back and take the node from the second.
+        std::this_thread::sleep_for(3s);
+        CHECK_FALSE((*first)->connected());
+        CHECK((*second)->connected());
+        CHECK_FALSE((*second)->readOnly());
+        CHECK_FALSE(lostItsLink(**second));
     }
 
     SUBCASE("the watch token makes a viewer of whoever presents it") {

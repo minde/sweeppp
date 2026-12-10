@@ -9,6 +9,8 @@
 # Reconfiguring is cheap and getting it wrong is expensive -- a stale cache
 # produces errors that point anywhere but at the cause. Each build target
 # therefore configures first.
+# bash, for PIPESTATUS in the soak target.
+SHELL   := bash
 CMAKE   ?= cmake
 CTEST   ?= ctest
 PRESET  ?= dev
@@ -135,13 +137,59 @@ serve: build ## Run the remote node (loopback only unless ARGS says otherwise)
 test: build ## Build and run the test suite
 	@$(CTEST) --test-dir $(BUILD_DIR) --output-on-failure
 
+# The sanitizer settings CI uses (.github/workflows/pr.yml), so a local run
+# and a pull request agree on what a failure is. Leak detection is off on
+# purpose: the plugin SDK keeps each event subscription's binding for the life
+# of the process (see Host::subscribe), which LeakSanitizer reports on every
+# plugin test. Clang gives the cleanest run (CC=clang CXX=clang++); GCC works.
+SANITIZER_ENV = ASAN_OPTIONS=$${ASAN_OPTIONS:-abort_on_error=1:detect_leaks=0} \
+                TSAN_OPTIONS=$${TSAN_OPTIONS:-halt_on_error=1} \
+                UBSAN_OPTIONS=$${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}
+
 .PHONY: asan
 asan: ## Run the tests under AddressSanitizer + UBSan
-	@$(MAKE) test PRESET=asan
+	@$(SANITIZER_ENV) $(MAKE) test PRESET=asan
 
 .PHONY: tsan
 tsan: ## Run the tests under ThreadSanitizer (the acquisition pipeline)
-	@$(MAKE) test PRESET=tsan
+	@$(SANITIZER_ENV) $(MAKE) test PRESET=tsan
+
+# ------------------------------------------------------------- reliability
+#
+# The node runs unattended in the field, so beyond "the tests pass" there are
+# three further questions, each with a target. docs/testing.md has the whole
+# procedure, including the part that needs a real radio.
+
+# The tests that start nodes, clients and links: everything timing can break.
+LINK_TESTS = ^(reliability|remote):
+
+# Does it pass every time? A test that fails one run in fifty is a fault that
+# shows up once per exercise. Each test is run REPEAT times; one failure fails.
+REPEAT ?= 20
+.PHONY: flaky
+flaky: build ## Run the link and node tests REPEAT times each (default 20); any failure fails
+	@$(CTEST) --test-dir $(BUILD_DIR) --output-on-failure -R '$(LINK_TESTS)' \
+		--repeat until-fail:$(REPEAT)
+
+# Does it still pass after an hour of it? The fault-injection tests run for
+# SOAK_SECONDS each instead of a few seconds -- link cuts, client churn, an
+# operator changing everything -- together with the cases that wait out real
+# timeouts. The node's own log is dropped; a failure prints what it needs.
+SOAK_SECONDS ?= 600
+.PHONY: soak
+soak: build ## Fault-injection tests run long: SOAK_SECONDS each (default 600), slow cases included
+	@SWEEPPP_SOAK_SECONDS=$(SOAK_SECONDS) SWEEPPP_SLOW_TESTS=1 \
+		$(DIST_DIR)/sweeppp-tests -tc='reliability:*' 2>/dev/null \
+		| grep -Ev '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]+Z \[' ; exit $${PIPESTATUS[0]}
+
+# Everything, in the order that fails fastest: the suite, both sanitizers,
+# the standalone library, the repeat run, then a short soak. Green here is the
+# bar for taking a build to the hardware tests in docs/testing.md.
+.PHONY: reliability
+reliability: check ## The whole software gate: check + flaky + a 60 s soak (see docs/testing.md)
+	@$(MAKE) flaky
+	@$(MAKE) soak SOAK_SECONDS=60
+	@echo "reliability gate passed"
 
 # libsweepsfile checks itself.
 #
@@ -218,6 +266,8 @@ help: ## Show this help
 	@echo "  PRESET=<name>   dev (default), debug, release, headless, asan, tsan"
 	@echo "  JOBS=<n>        parallel build jobs"
 	@echo "  ARGS=\"...\"      extra arguments for run/cli/sweep targets"
+	@echo "  REPEAT=<n>      runs per test for 'make flaky' (default 20)"
+	@echo "  SOAK_SECONDS=<n> seconds per test for 'make soak' (default 600)"
 	@echo "  WITHOUT=\"...\"   modules to switch off for 'make without'"
 	@echo "  BUILD_TYPE=<t>  build type for 'make without' (default RelWithDebInfo)"
 	@echo ""

@@ -6,6 +6,7 @@
 #include "sweeps/FileFormat.hpp"
 #include "sweeps/Log.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -138,7 +139,11 @@ public:
     [[nodiscard]] Status close();
 
     [[nodiscard]] const std::filesystem::path& path() const noexcept { return m_path; }
-    [[nodiscard]] std::uint64_t bytesWritten() const noexcept { return m_bytesWritten; }
+    /// Safe from any thread: a recorder writes on its own thread while a
+    /// status display or a remote node's telemetry asks how far it has got.
+    [[nodiscard]] std::uint64_t bytesWritten() const noexcept {
+        return m_bytesWritten.load(std::memory_order_relaxed);
+    }
     [[nodiscard]] std::uint64_t linesWritten() const noexcept { return m_linesWritten; }
     [[nodiscard]] std::uint32_t segmentCount() const noexcept {
         return static_cast<std::uint32_t>(m_segments.size());
@@ -225,7 +230,7 @@ private:
     std::vector<SegmentState> m_segments;
     std::vector<IndexEntry> m_index;
 
-    std::uint64_t m_bytesWritten = 0;
+    std::atomic<std::uint64_t> m_bytesWritten{0};
     std::uint64_t m_linesWritten = 0;
     std::uint64_t m_startWallNs = 0;
     std::uint64_t m_startMonotonicNs = 0;

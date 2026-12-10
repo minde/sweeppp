@@ -2076,10 +2076,10 @@ void MainWindow::drawRangeSection() {
         // The radio's own range only: with none open, viewLimits falls back to
         // the data on screen, which is no limit on what may be planned.
         const ISdrDevice* radio = m_state.device();
-        const ViewLimits limits =
-            radio != nullptr
-                ? ViewLimits{std::max(0.0, radio->info().minFrequencyHz), radio->info().maxFrequencyHz}
-                : ViewLimits{};
+        const ViewLimits limits = radio != nullptr
+                                      ? ViewLimits{std::max(0.0, radio->info().minFrequencyHz),
+                                                   radio->info().maxFrequencyHz}
+                                      : ViewLimits{};
         if (limits.bounded()) {
             bool clamped = false;
             for (SweepSegment& segment : plan.segments) {

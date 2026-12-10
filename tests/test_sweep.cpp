@@ -9,6 +9,7 @@
 #include <doctest/doctest.h>
 #include <filesystem>
 #include <format>
+#include <limits>
 #include <sweeppp/backends/sdr/SyntheticDevice.hpp>
 #include <sweeppp/core/Clock.hpp>
 #include <sweeppp/core/EventBus.hpp>
@@ -130,6 +131,89 @@ TEST_CASE("an invalid plan is rejected with a reason") {
     const auto overlapping = plan.validate();
     REQUIRE_FALSE(overlapping.has_value());
     CHECK(overlapping.error().message().find("overlap") != std::string::npos);
+}
+
+TEST_CASE("a plan with a number that is not one is rejected, not attempted") {
+    // These arrive from files and over the network. A NaN passes every
+    // ordinary comparison, and an infinite stop is a sweep with no end.
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+
+    const auto base = [] {
+        SweepPlan plan;
+        plan.segments = {SweepSegment{.startHz = 2.4e9, .stopHz = 2.5e9}};
+        plan.sampleRate = 20e6;
+        plan.rbwHz = 100e3;
+        return plan;
+    };
+    REQUIRE(base().validate().has_value());
+
+    for (const double bad : {nan, inf, -inf}) {
+        INFO("value ", bad);
+        SweepPlan plan = base();
+        plan.sampleRate = bad;
+        CHECK_FALSE(plan.validate().has_value());
+
+        plan = base();
+        plan.rbwHz = bad;
+        CHECK_FALSE(plan.validate().has_value());
+
+        plan = base();
+        plan.segments.front().stopHz = bad;
+        CHECK_FALSE(plan.validate().has_value());
+
+        plan = base();
+        plan.segments.front().startHz = bad;
+        CHECK_FALSE(plan.validate().has_value());
+
+        plan = base();
+        plan.dwellSeconds = bad;
+        CHECK_FALSE(plan.validate().has_value());
+
+        plan = base();
+        plan.stepOverlap = bad;
+        CHECK_FALSE(plan.validate().has_value());
+    }
+
+    SweepPlan negative = base();
+    negative.segments.front().startHz = -1e6;
+    CHECK_FALSE(negative.validate().has_value());
+}
+
+TEST_CASE("a plan too large for any machine is refused with the reason") {
+    // One slipped unit: 1 Hz where 1 kHz was meant, across the whole range.
+    SweepPlan fine;
+    fine.segments = {SweepSegment{.startHz = 70e6, .stopHz = 6e9}};
+    fine.sampleRate = 20e6;
+    fine.rbwHz = 1.0;
+    const auto hugeFft = SweepPlanner::plan(fine, backend(), 100e-6);
+    REQUIRE_FALSE(hugeFft.has_value());
+    CHECK(hugeFft.error().message().find("FFT") != std::string::npos);
+
+    // A resolution the transform can do, over a range that makes too many bins.
+    SweepPlan wide;
+    wide.segments = {SweepSegment{.startHz = 0.0, .stopHz = 1e12}};
+    wide.sampleRate = 20e6;
+    wide.rbwHz = 100.0;
+    const auto hugeGrid = SweepPlanner::plan(wide, backend(), 100e-6);
+    REQUIRE_FALSE(hugeGrid.has_value());
+    CHECK(hugeGrid.error().message().find("bins") != std::string::npos);
+
+    // And one that is coarse enough to fit the grid but would never finish a pass.
+    SweepPlan endless;
+    endless.segments = {SweepSegment{.startHz = 0.0, .stopHz = 1e15}};
+    endless.sampleRate = 20e6;
+    endless.rbwHz = 20e6;
+    CHECK_FALSE(SweepPlanner::plan(endless, backend(), 100e-6).has_value());
+
+    // What a radio here is actually swept at stays well inside.
+    SweepPlan real;
+    real.segments = {SweepSegment{.startHz = 70e6, .stopHz = 6e9}};
+    real.sampleRate = 20e6;
+    real.rbwHz = 200e3;
+    CHECK(SweepPlanner::plan(real, backend(), 100e-6).has_value());
+    real.rbwHz = 10e3;
+    CHECK(SweepPlanner::plan(real, backend(), 100e-6).has_value());
 }
 
 TEST_CASE("the planner covers a contiguous range with no gaps") {

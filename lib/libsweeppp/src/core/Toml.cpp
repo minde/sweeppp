@@ -13,6 +13,11 @@
 #include <sstream>
 #include <system_error>
 
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 namespace fs = std::filesystem;
 
 namespace sweeppp::toml_util {
@@ -90,32 +95,99 @@ std::string commentEachLine(std::string_view header) {
 
 } // namespace
 
+namespace {
+
+/// Where a character outside ASCII stands outside any string or comment, if
+/// one does.
+///
+/// TOML allows none there, so this only ever refuses a document the parser
+/// would refuse too. It is done first because the vendored parser must not be
+/// shown one: its whitespace test has no answer for most of them and runs into
+/// an "unreachable" -- undefined behaviour, in a release build anything at
+/// all -- and documents reach it from the network before a peer has given a
+/// token, and from a state file a power cut has scribbled on.
+///
+/// Where the quoting is ambiguous it errs towards "inside a string", which
+/// leaves the document to the parser exactly as before.
+std::optional<std::size_t> strayNonAscii(std::string_view text) {
+    std::size_t i = text.starts_with("\xEF\xBB\xBF") ? 3 : 0; // a byte-order mark is allowed
+    while (i < text.size()) {
+        const char c = text[i];
+        if (c == '#') {
+            while (i < text.size() && text[i] != '\n') {
+                ++i;
+            }
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            const bool triple = i + 2 < text.size() && text[i + 1] == c && text[i + 2] == c;
+            const bool escapes = c == '"';
+            i += triple ? 3 : 1;
+            while (i < text.size()) {
+                if (escapes && text[i] == '\\') {
+                    i += 2;
+                } else if (triple) {
+                    if (i + 2 < text.size() && text[i] == c && text[i + 1] == c &&
+                        text[i + 2] == c) {
+                        i += 3;
+                        break;
+                    }
+                    ++i;
+                } else if (text[i] == c || text[i] == '\n') {
+                    ++i;
+                    break;
+                } else {
+                    ++i;
+                }
+            }
+            continue;
+        }
+        if (static_cast<unsigned char>(c) >= 0x80U) {
+            return i;
+        }
+        ++i;
+    }
+    return std::nullopt;
+}
+
+} // namespace
+
 Result<::toml::table> load(const fs::path& path) {
     std::error_code ec;
     if (!fs::is_regular_file(path, ec)) {
         return fail<::toml::table>(ErrorCode::NotFound, "no such file: {}", path.string());
     }
 
-    try {
-        return ::toml::parse_file(path.string());
-    } catch (const ::toml::parse_error& error) {
-        // toml++ reports line and column; carrying them through is the
-        // difference between "bad theme file" and a fixable message.
-        return fail<::toml::table>(ErrorCode::ParseError, "{}:{}:{}: {}", path.string(),
-                                   error.source().begin.line, error.source().begin.column,
-                                   std::string(error.description()));
-    } catch (const std::exception& error) {
-        return fail<::toml::table>(ErrorCode::IoError, "{}: {}", path.string(), error.what());
+    // Read here rather than by the parser, so the same check stands in front
+    // of a file as in front of a message.
+    std::ifstream in(path, std::ios::binary);
+    std::ostringstream contents;
+    contents << in.rdbuf();
+    if (!in) {
+        return fail<::toml::table>(ErrorCode::IoError, "{}: could not be read", path.string());
     }
+    return parse(contents.str(), path.string());
 }
 
 Result<::toml::table> parse(std::string_view text, std::string_view origin) {
+    if (const auto stray = strayNonAscii(text)) {
+        const auto line =
+            1 + std::count(text.begin(), text.begin() + static_cast<std::ptrdiff_t>(*stray), '\n');
+        return fail<::toml::table>(ErrorCode::ParseError,
+                                   "{}:{}: a character outside ASCII where only a quoted string "
+                                   "or a comment may hold one",
+                                   origin, line);
+    }
     try {
         return ::toml::parse(text, std::string(origin));
     } catch (const ::toml::parse_error& error) {
+        // toml++ reports line and column; carrying them through is the
+        // difference between "bad theme file" and a fixable message.
         return fail<::toml::table>(ErrorCode::ParseError, "{}:{}:{}: {}", origin,
                                    error.source().begin.line, error.source().begin.column,
                                    std::string(error.description()));
+    } catch (const std::exception& error) {
+        return fail<::toml::table>(ErrorCode::IoError, "{}: {}", origin, error.what());
     }
 }
 
@@ -127,6 +199,24 @@ std::string toString(const ::toml::table& table, std::string_view header) {
     stream << table << '\n';
     return stream.str();
 }
+
+namespace {
+
+/// Best effort: a filesystem that cannot sync (some network mounts) still
+/// gets the write-then-rename, which is what it had before.
+void syncToDisk(const fs::path& path) {
+#if !defined(_WIN32)
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        (void)::fsync(fd);
+        ::close(fd);
+    }
+#else
+    (void)path;
+#endif
+}
+
+} // namespace
 
 Status save(const fs::path& path, const ::toml::table& table, std::string_view header) {
     std::error_code ec;
@@ -154,11 +244,18 @@ Status save(const fs::path& path, const ::toml::table& table, std::string_view h
         }
     }
 
+    // On disk before it takes the old file's name. Without this a power cut
+    // shortly after the rename can leave the new name on a file whose contents
+    // never left the page cache: zero bytes, where the previous settings were.
+    syncToDisk(temporary);
+
     fs::rename(temporary, path, ec);
     if (ec) {
         fs::remove(temporary, ec);
         return fail(ErrorCode::IoError, "could not replace {}: {}", path.string(), ec.message());
     }
+    // And the rename itself, which lives in the directory.
+    syncToDisk(path.has_parent_path() ? path.parent_path() : fs::path("."));
     return ok();
 }
 

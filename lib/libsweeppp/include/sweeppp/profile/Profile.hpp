@@ -11,9 +11,9 @@
 #include "sweeppp/ui/ViewSettings.hpp"
 
 #include <filesystem>
+#include <string>
 #include <string_view>
 #include <toml++/toml.hpp>
-#include <string>
 #include <vector>
 
 namespace sweeppp {
@@ -68,9 +68,8 @@ struct Profile {
     /// remote protocol carries a run configuration as, so a server and a
     /// desktop agree on what a profile is by sharing the one definition.
     /// `origin` names where the table came from in any warning.
-    [[nodiscard]] static Result<Profile> fromTable(const ::toml::table& table,
-                                                   std::string_view fallbackName,
-                                                   std::string_view origin);
+    [[nodiscard]] static Result<Profile>
+    fromTable(const ::toml::table& table, std::string_view fallbackName, std::string_view origin);
 
     /// The table `save` writes.
     [[nodiscard]] ::toml::table toTable() const;

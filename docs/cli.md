@@ -28,6 +28,10 @@ sweeppp --config-dir ~/sweeppp-bench  # keep settings in another folder
 of the [default one](user-guide.md#where-settings-are-stored). It is created if
 it doesn't exist, and plugins and the History viewer use it too.
 
+Running Sweep++ more than once, for example a window per remote node, needs a
+folder per window; see
+[Several nodes at once](remote.md#6-using-it).
+
 On macOS, run the binary inside the bundle:
 `Sweep++.app/Contents/MacOS/Sweep++` (or `"Sweep++ Nightly.app/Contents/MacOS/Sweep++ Nightly"`).
 

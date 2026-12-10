@@ -196,11 +196,19 @@ Status SweepPlan::validate() const {
     if (segments.empty()) {
         return fail(ErrorCode::InvalidArgument, "a sweep plan needs at least one segment");
     }
-    if (sampleRate <= 0.0) {
+    // Finite first: every comparison below is false for a NaN, so one would
+    // pass as valid, and an infinite stop frequency is a sweep with no end --
+    // the planner would lay out steps for it until the memory ran out. Plans
+    // arrive from files and over the network, not only from the dialog.
+    if (!std::isfinite(sampleRate) || sampleRate <= 0.0) {
         return fail(ErrorCode::InvalidArgument, "sample rate must be positive");
     }
-    if (rbwHz <= 0.0) {
+    if (!std::isfinite(rbwHz) || rbwHz <= 0.0) {
         return fail(ErrorCode::InvalidArgument, "RBW must be positive");
+    }
+    if (!std::isfinite(usableBandwidthFraction) || !std::isfinite(stepOverlap) ||
+        !std::isfinite(dwellSeconds) || !std::isfinite(dcGuardFraction)) {
+        return fail(ErrorCode::InvalidArgument, "a sweep plan setting is not a number");
     }
     if (usableBandwidthFraction <= 0.0 || usableBandwidthFraction > 1.0) {
         return fail(ErrorCode::InvalidArgument,
@@ -213,6 +221,10 @@ Status SweepPlan::validate() const {
 
     for (std::size_t i = 0; i < segments.size(); ++i) {
         const SweepSegment& segment = segments[i];
+        if (!std::isfinite(segment.startHz) || !std::isfinite(segment.stopHz) ||
+            !std::isfinite(segment.dwellSeconds) || segment.startHz < 0.0) {
+            return fail(ErrorCode::InvalidArgument, "segment {} is not a frequency range", i);
+        }
         if (!segment.valid()) {
             return fail(ErrorCode::InvalidArgument, "segment {} is empty or inverted ({} to {})", i,
                         toml_util::formatFrequencyShort(segment.startHz),
@@ -528,8 +540,19 @@ Result<SweepSchedule> SweepPlanner::plan(const SweepPlan& plan, IFftBackend& bac
     }
     const double enbw = window->properties().enbw;
 
-    const auto desiredSize =
-        static_cast<std::size_t>(std::ceil(plan.sampleRate * enbw / plan.rbwHz));
+    // Bounded before anything is sized by it. A resolution a thousand times
+    // finer than was meant is one slipped unit in a dialog or a command line,
+    // and unbounded it asks for a transform, a grid and a step list that take
+    // the machine down with them -- on a node, with nobody there to restart it.
+    const double wantedSize = std::ceil(plan.sampleRate * enbw / plan.rbwHz);
+    if (!(wantedSize <= static_cast<double>(kMaxPlanFftSize))) {
+        return fail<SweepSchedule>(ErrorCode::InvalidArgument,
+                                   "an RBW of {} at {} needs a {:.3g} point FFT; the largest is {}",
+                                   toml_util::formatFrequencyShort(plan.rbwHz),
+                                   toml_util::formatFrequencyShort(plan.sampleRate), wantedSize,
+                                   kMaxPlanFftSize);
+    }
+    const auto desiredSize = static_cast<std::size_t>(wantedSize);
     const std::size_t fftSize = backend.snapSize(desiredSize);
     if (!backend.supportsSize(fftSize)) {
         return fail<SweepSchedule>(ErrorCode::InvalidArgument,
@@ -549,7 +572,16 @@ Result<SweepSchedule> SweepPlanner::plan(const SweepPlan& plan, IFftBackend& bac
     // per-segment grids that the display would have to reconcile.
     schedule.gridStartHz = plan.lowestHz();
     const double gridSpan = plan.highestHz() - plan.lowestHz();
-    schedule.gridBinCount = static_cast<std::size_t>(std::ceil(gridSpan / binWidth));
+    const double wantedBins = std::ceil(gridSpan / binWidth);
+    if (!(wantedBins <= static_cast<double>(kMaxPlanGridBins))) {
+        return fail<SweepSchedule>(
+            ErrorCode::InvalidArgument,
+            "{} at an RBW of {} is {:.3g} bins; the most is {} -- widen the RBW or narrow the "
+            "range",
+            toml_util::formatFrequencyShort(gridSpan),
+            toml_util::formatFrequencyShort(schedule.actualRbwHz), wantedBins, kMaxPlanGridBins);
+    }
+    schedule.gridBinCount = static_cast<std::size_t>(wantedBins);
 
     if (schedule.gridBinCount == 0) {
         return fail<SweepSchedule>(ErrorCode::InvalidArgument, "the plan covers no bandwidth");
@@ -581,6 +613,16 @@ Result<SweepSchedule> SweepPlanner::plan(const SweepPlan& plan, IFftBackend& bac
     if (advance <= 0.0) {
         return fail<SweepSchedule>(ErrorCode::InvalidArgument,
                                    "usable bandwidth and overlap leave no forward progress");
+    }
+
+    double wantedSteps = 0.0;
+    for (const SweepSegment& segment : plan.segments) {
+        wantedSteps += std::ceil(segment.spanHz() / advance) + 1.0;
+    }
+    if (!(wantedSteps <= static_cast<double>(kMaxPlanSteps))) {
+        return fail<SweepSchedule>(ErrorCode::InvalidArgument,
+                                   "the plan needs {:.3g} retunes a pass; the most is {}",
+                                   wantedSteps, kMaxPlanSteps);
     }
 
     std::uint32_t stepIndex = 0;

@@ -181,6 +181,7 @@ Run `make` on its own for the full list. Variables: `PRESET` (default `dev`),
 | `make asan`, `make tsan`                                                           | Run the tests under the sanitizers.                                  |
 | `make sweepsfile`                                                                  | Build, test and install-check libsweepsfile on its own.              |
 | `make check`                                                                       | Everything CI runs: `test`, `sweepsfile`, `asan` and `tsan`.         |
+| `make flaky`, `make soak`, `make reliability`                                      | Repeat runs, long fault-injection runs, and all of it; see [testing.md](testing.md). |
 | `make modules`                                                                     | List the names `make without` accepts.                               |
 | `make without WITHOUT="…"`                                                         | Build with some parts turned off.                                    |
 | `make format`, `make format-check`, `make tidy`, `make check-headers`, `make lint` | See [Code quality](#code-quality).                                   |
@@ -220,6 +221,17 @@ filters such as `-tc="name*"`.
 `make check` runs everything CI runs, including both sanitizer builds and the
 standalone libsweepsfile checks.
 
+Beyond that, for a build that is going to run unattended:
+
+```sh
+make flaky                  # the link and node tests, 20 times each
+make soak                   # the fault-injection tests, 10 minutes each
+make reliability            # check + flaky + a short soak
+```
+
+[Testing for the field](testing.md) explains what these establish, and the
+tests that need a real radio.
+
 ## Code quality
 
 | Target               | Does                                                                                                                         |
@@ -240,7 +252,7 @@ Windows builds are experimental. The only tested recipe is the CI job in
 
 - uses MSVC;
 - installs `fftw3`, `glfw3`, `pkgconf` and `curl` from vcpkg;
-- installs `libhackrf`, `rtl-sdr` and `libiio-c` from conda-forge, which also
+- installs `libhackrf`, `rtl-sdr` and `libiio-devel` from conda-forge, which also
   brings libusb and libxml2;
 - unpacks libbladeRF from Nuand's Windows installer;
 - writes `.pc` files for the libraries that don't ship one, and configures with

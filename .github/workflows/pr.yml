@@ -138,35 +138,24 @@ jobs:
     if: always() && (needs.gate.outputs.trusted == 'true' || needs.approve.result == 'success')
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
-    # windows-x64 carries build.yml's flag with it: nothing has ever compiled
-    # this tree with cl.exe, and until something does, gating every pull request
-    # on it blocks them for a reason no pull request caused.
+    # For an entry marked experimental, should one be added: it reports
+    # without gating the pull request.
     continue-on-error: ${{ matrix.experimental || false }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          # Three of build.yml's nine, named the same so a failure here and a
-          # failure there are recognisably the same entry. The other six differ
-          # from one of these only in which distribution's libraries they link
-          # against, which is what packaging establishes and a pull request
-          # does not.
+          # Linux only. This fork is deployed on Linux nodes and Linux
+          # desktops and supports nothing else, so a pull request is not held
+          # up by macOS or Windows. The steps for both are kept below, each
+          # behind its `runner.os` test, so adding an entry here (as in
+          # build.yml: macos-arm on macos-latest, windows-x64 on windows-2025)
+          # brings one back.
           - name: ubuntu2404-amd64
             runner: ubuntu-24.04
             apt: g++-14
             cc: gcc-14
             cxx: g++-14
-          - name: macos-arm
-            runner: macos-latest
-            apt: ''
-            cc: ''
-            cxx: ''
-          - name: windows-x64
-            runner: windows-2025
-            apt: ''
-            cc: ''
-            cxx: ''
-            experimental: true
 
     env:
       # Empty is falsy to CMake's compiler detection, so the unpinned entries
@@ -283,14 +272,16 @@ jobs:
       #
       # librtlsdr and libiio go into the same environment, so that there is
       # one libusb-1.0.dll: the one every radio library loads, and the one the
-      # Fobos plugin -- which calls libusb itself -- links against. libiio-c
-      # rather than libiio, which adds the Python bindings.
+      # Fobos plugin -- which calls libusb itself -- links against.
+      # libiio-devel rather than libiio, which adds the Python bindings: since
+      # build 3 of 0.26 conda-forge keeps iio.h and the import library there,
+      # and libiio-c, which it depends on, is the DLL alone.
       - name: libhackrf, librtlsdr and libiio (conda-forge)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           & "$env:CONDA\Scripts\conda.exe" create -y -p C:\sweeppp-hackrf `
-            -c conda-forge --override-channels libhackrf=2026.01.3 rtl-sdr=2.0.3 libiio-c=0.26
+            -c conda-forge --override-channels libhackrf=2026.01.3 rtl-sdr=2.0.3 libiio-devel=0.26
           Get-ChildItem -Recurse C:\sweeppp-hackrf\Library\bin -Filter *.dll |
             ForEach-Object { $_.FullName }
 
@@ -522,9 +513,10 @@ jobs:
         run: ctest --test-dir build/dev --output-on-failure
 
 
-  # Clang, not GCC: cmake/Sanitizers.cmake passes -fsanitize-ignorelist=, which
-  # is a Clang-only option -- g++ rejects it outright. g++-14 is installed
-  # alongside so Clang has a libstdc++ with <print> and <expected>.
+  # Clang, not GCC: the ignore list in cmake/Sanitizers.cmake that keeps
+  # vendored code out of the reports is a Clang-only option, and a GCC build
+  # goes without it. g++-14 is installed alongside so Clang has a libstdc++
+  # with <print> and <expected>.
   #
   # Clang 19 is the floor, and the runner image stops at 18.1.3, so it comes
   # from apt.llvm.org. libstdc++ gates <expected> and <format> on
@@ -596,6 +588,42 @@ jobs:
 
       - name: Test
         run: ctest --preset ${{ matrix.preset }}
+
+  # The node runs unattended, so "passes" is not enough: it has to pass every
+  # time, and keep passing while links cut out and clients come and go. Each
+  # link and node test is run several times over -- a test that fails one run
+  # in twenty is a fault that turns up once per exercise -- and then the
+  # fault-injection tests are run long. `make soak` at its default ten minutes
+  # a test, and the hardware procedure, are for before a deployment:
+  # docs/testing.md.
+  reliability:
+    name: reliability (repeat + soak)
+    needs: [gate, approve]
+    if: always() && (needs.gate.outputs.trusted == 'true' || needs.approve.result == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CC: gcc-14
+      CXX: g++-14
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends $LINUX_PACKAGES g++-14
+
+      - name: Cache fetched dependencies
+        uses: actions/cache@v6
+        with:
+          path: build/dev/_deps
+          key: deps-pr-reliability-${{ hashFiles('cmake/Dependencies.cmake') }}
+
+      - name: Repeat
+        run: make flaky REPEAT=10
+
+      - name: Soak
+        run: make soak SOAK_SECONDS=45
 
   # libsweepsfile is MIT, dependency-free and meant to be usable by projects
   # that have never heard of Sweep++, so it is checked the way such a consumer

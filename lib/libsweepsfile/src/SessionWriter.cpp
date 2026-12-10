@@ -140,7 +140,7 @@ Status SessionWriter::writeRecord(RecordType type, const std::vector<std::byte>&
                    static_cast<std::streamsize>(payload.size()));
 
     if (!m_stream) {
-        return fail(ErrorCode::IoError, "write failed at {} bytes", m_bytesWritten);
+        return fail(ErrorCode::IoError, "write failed at {} bytes", m_bytesWritten.load());
     }
 
     m_bytesWritten += encoded.size() + payload.size();
@@ -626,7 +626,7 @@ Status SessionWriter::close() {
 
     logInfo(m_config.log, "closed {}: {} lines, {} segments, {} tiles, {}",
             m_path.filename().string(), m_linesWritten, m_segments.size(), m_index.size(),
-            formatBytes(m_bytesWritten));
+            formatBytes(m_bytesWritten.load()));
 
     return written;
 }

@@ -90,7 +90,11 @@ PanelSplits clampSplits(const PanelSplits& splits) noexcept {
         const std::array<float, 2> cuts{finite(requested[0], fallback[0]),
                                         finite(requested[1], fallback[1])};
         const float first = std::clamp(cuts[0], kMinThird, 1.0F - (kMinThird * 2.0F));
-        const float second = std::clamp(cuts[1], first + kMinThird, 1.0F - kMinThird);
+        // With the first cut at its limit the two bounds meet, and in floats
+        // the lower can land a hair above the upper -- which std::clamp may
+        // not be given, and a hardened standard library aborts on.
+        const float lowest = first + kMinThird;
+        const float second = std::clamp(cuts[1], lowest, std::max(lowest, 1.0F - kMinThird));
         return std::array<float, 2>{first, second};
     };
     out.thirdsX = thirds(splits.thirdsX, defaults.thirdsX);

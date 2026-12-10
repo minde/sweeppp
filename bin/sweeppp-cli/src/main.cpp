@@ -1687,8 +1687,8 @@ int runDoctor(const Options& options) {
     if (auto probe = remote::Connection::connect("127.0.0.1", port, std::chrono::milliseconds(500));
         probe) {
         nodeRunningHere = true;
-        report.warn("node", std::format("a node is already serving on port {}; it holds the radio",
-                                        port),
+        report.warn("node",
+                    std::format("a node is already serving on port {}; it holds the radio", port),
                     "the radio test needs it stopped: sudo systemctl stop sweeppp-node "
                     "(start it again afterwards)");
     } else {
@@ -1820,11 +1820,11 @@ int runDoctor(const Options& options) {
                 }
                 if (health.passes >= 1) {
                     if (health.coverage < 0.95) {
-                        report.warn("coverage",
-                                    std::format("{:.0f}% of each pass measured",
-                                                health.coverage * 100.0),
-                                    "the CPU cannot process every step: raise --rbw, lower the "
-                                    "sample rate, or narrow the range");
+                        report.warn(
+                            "coverage",
+                            std::format("{:.0f}% of each pass measured", health.coverage * 100.0),
+                            "the CPU cannot process every step: raise --rbw, lower the "
+                            "sample rate, or narrow the range");
                     } else {
                         report.pass("coverage", std::format("{:.0f}% of each pass measured; "
                                                             "{:.1f} s per pass",
@@ -1839,7 +1839,8 @@ int runDoctor(const Options& options) {
                     report.warn("overload",
                                 std::format("{:.1f}% of samples clipped; strongest {:.1f} dBFS at "
                                             "{}",
-                                            static_cast<double>(health.clippedFraction) * 100.0, static_cast<double>(health.peakDbfs),
+                                            static_cast<double>(health.clippedFraction) * 100.0,
+                                            static_cast<double>(health.peakDbfs),
                                             toml_util::formatFrequencyShort(health.peakHz)),
                                 "a strong signal is overloading the radio -- often the 4G router "
                                 "or Starlink next to it. Move the antenna away from them, turn the "
@@ -1847,7 +1848,8 @@ int runDoctor(const Options& options) {
                 } else {
                     report.pass("overload",
                                 std::format("no clipping; strongest {:.1f} dBFS at {}",
-                                            static_cast<double>(health.peakDbfs), toml_util::formatFrequencyShort(health.peakHz)));
+                                            static_cast<double>(health.peakDbfs),
+                                            toml_util::formatFrequencyShort(health.peakHz)));
                 }
             }
         }
@@ -1988,9 +1990,8 @@ public:
                      100.0 * static_cast<double>(measuredBins) /
                          static_cast<double>(std::max<std::size_t>(frame->binCount(), 1)),
                      peak,
-                     toml_util::formatFrequencyShort(frame->startHz +
-                                                     frame->binWidthHz *
-                                                         (static_cast<double>(peakBin) + 0.5)),
+                     toml_util::formatFrequencyShort(
+                         frame->startHz + frame->binWidthHz * (static_cast<double>(peakBin) + 0.5)),
                      ageMs, m_frames, link);
     }
 

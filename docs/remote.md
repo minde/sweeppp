@@ -399,13 +399,70 @@ the same spectrum and can change nothing on the node.
 - **What a viewer can still set.** Its own "Remote link" settings below, its
   zoom, its own display and its own local recording. Start and Stop start and
   stop the stream to that viewer only.
-- **A second controller still takes over** from the first, as before. Viewers
-  are left connected when that happens.
+- **A second controller takes over** from the first. The first is not dropped:
+  it is told, turns read-only and keeps watching, and it stays a viewer if its
+  link drops and reconnects. To take control back, connect again. Viewers are
+  left connected throughout. (On a node started with `--max-viewers 0` there
+  is no viewer to become: the first is shown out and does not reconnect.)
 - **A token that can only watch.** Start the node with `--watch-token <secret>`
   as well as `--token`. Whoever connects with the watch token is a viewer,
   whether they tick Read-only or not. Without it, a viewer uses the node's own
   token, and read-only is a choice the client makes, not something the node
   enforces.
+
+**Several nodes at once.** One Sweep++ window shows one node. To watch radios
+in three places, run the application three times, each with a settings folder
+of its own:
+
+```sh
+sweeppp --config-dir ~/.config/sweeppp-north &
+sweeppp --config-dir ~/.config/sweeppp-harbour &
+sweeppp --config-dir ~/.config/sweeppp-hill &
+```
+
+In each, the first time, **Connect to network device... → Sweep++ node** and
+give that site's address and token. From then on each window reopens its own
+node when started the same way.
+
+- **Why a folder each.** The folder holds the node's address and token, the
+  layout, the markers and the profiles. Three windows on one folder all read
+  the same settings and the last one closed overwrites the others. The folder
+  is created if it does not exist; name it after the site.
+- **Telling them apart.** The window title carries the radio and the node's
+  address (`HackRF Pro @ 100.101.102.103`), and the device panel's **Link**
+  line says the same.
+- **Each node is separate.** Its own controller, its own range and gains, its
+  own recording on its own disk. Nothing set in one window reaches another
+  node. One window per node may be the controller; open any of them
+  **Read-only** if someone else is driving that site.
+- **Recordings made on the desktop** go to the `sessions` folder inside each
+  window's own settings folder, so they are separate per site as well.
+- **Link usage adds up.** Each window has its own connection, so three nodes
+  cost three times the figures in [Bandwidth](#7-bandwidth), on the desktop's
+  side. Each node's own link carries only its own stream. On a weak link,
+  lower **Update rate** and **Resolution** in the windows you are not looking
+  at.
+- **A node per site, not a radio per window.** Each site runs its own node
+  (`sweeppp-cli serve`) with its own token; do not point two nodes at one
+  radio.
+- **Without the application.** `sweeppp-cli watch TOKEN@NODE` in three
+  terminals prints each site's passes and strongest signal, read-only, and is
+  the quickest check that all three are up.
+
+What separate windows do not give is one site compared with another: the same
+band from three places on one frequency axis, or one list of detections for
+all of them. The application holds one radio at a time, so that is not
+something a setting turns on.
+
+A launcher per site saves typing. On Linux, as
+`~/.local/share/applications/sweeppp-north.desktop`:
+
+```ini
+[Desktop Entry]
+Type=Application
+Name=Sweep++ North
+Exec=sh -c 'exec sweeppp --config-dir "$HOME/.config/sweeppp-north"'
+```
 
 **Device panel → "Remote link".** These settings are local to the laptop and
 control what the node sends you:
@@ -648,6 +705,13 @@ binary.
 **Handshake.** The client sends Hello. The server answers Reject, or Welcome
 followed by State. Anything else within 10 s closes the connection.
 
+**Takeover.** When a controller connects and there is one already, the node
+sends the earlier one a second Welcome with `role = "watch"`, a warning Notice
+and the State, and treats it as a viewer from then on. A client that receives
+a Welcome mid-stream adopts the role in it. On a node that takes no viewers
+the earlier controller is sent a Reject and closed, and a client that gets a
+Reject mid-stream stops reconnecting.
+
 **Roles and versions.** The protocol is at version 3, which added roles. A node
 serves versions 2 and 3; a version 2 client is a controller. A controller sends
 2 in its Hello, since it uses nothing newer, so a new desktop still drives an
@@ -800,6 +864,10 @@ This fork fills in those gaps, following the code's existing patterns.
 
 ## 13. Testing that was done
 
+How to test a build before it goes to the field, in software and then on the
+hardware, is in [testing.md](testing.md). What follows is what was done when
+remote mode was written.
+
 - **Unit and end-to-end tests:** `ctest --preset dev`, or
   `./build/dev/dist/sweeppp-tests -tc="remote*"`. All 278 tests in the suite
   pass, including the 5 new ones.
@@ -868,8 +936,9 @@ This fork fills in those gaps, following the code's existing patterns.
 - **Desktop performance graphs** (FFT load, USB link) show the desktop's idle
   pipeline. The node's equivalents are in the device panel's health readings.
 - **One controller at a time.** A second desktop that is not connected
-  read-only takes over. The displaced desktop reconnects and takes it back, so
-  two controllers left open keep displacing each other; connect all but one
-  read-only.
+  read-only takes control, and the first becomes a viewer. Control goes to
+  whoever asked for it last; there is no way to refuse a takeover from someone
+  who holds the node's token. Give people who should only watch the
+  `--watch-token`.
 - **A viewer of a stopped node waits.** Its Start arms the stream, and frames
   arrive once the controller starts the node.
