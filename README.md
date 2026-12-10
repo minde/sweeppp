@@ -201,6 +201,7 @@ off in **Menu → Plugins**, and install plugins from other people. See
 | [Supported devices](docs/devices.md)                                    | What each radio can do and how to set it up                               |
 | [Plugins](docs/plugins.md)                                              | The bundled plugins, your own band plans and channels, installing plugins |
 | [Command line](docs/cli.md)                                             | `sweeppp-cli` and `sweeps`, for scripts and headless use                  |
+| [Quick start](docs/quickstart.md)                                       | A remote server with the radio and the desktop app on your PC (this fork) |
 | [Remote scanning](docs/remote.md)                                       | A field node next to the radio, viewed over a slow link (this fork)       |
 | [Testing for the field](docs/testing.md)                                | The software reliability gate, and the hardware test procedure (this fork) |
 | [`.sweeps` files](docs/sweeps-files.md)                                 | Reading and writing recordings from other programs                        |

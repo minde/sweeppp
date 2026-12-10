@@ -99,16 +99,16 @@ set(SWEEPPP_SANITIZER "" CACHE STRING "Sanitizer: '', address, thread, undefined
 # bundle identifier, window class, icon and configuration directory, so it
 # installs and runs beside a release.
 #
-# Nightly by default: a tree build is not a release, and one that used the
-# release's settings directory would be writing into the settings of the
-# Sweep++ a person has installed. Only the release preset -- what CI builds a
-# v* tag with -- says otherwise.
+# Release by default. This fork ships no packages, so the tree build is the
+# application: one name and one settings directory, whichever preset built it.
+# The nightly channel remains for CI, which asks for it by name for everything
+# but a v* tag.
 #
 # SWEEPPP_PRODUCT_NAME is what a person reads -- the window title, the .app,
 # the desktop entry. SWEEPPP_APP_ID is what a machine reads -- the config
 # directory, the .deb, the paths under /usr -- and the stem every branding/
 # file is named by.
-set(SWEEPPP_CHANNEL "nightly" CACHE STRING "Build channel: release or nightly")
+set(SWEEPPP_CHANNEL "release" CACHE STRING "Build channel: release or nightly")
 set_property(CACHE SWEEPPP_CHANNEL PROPERTY STRINGS release nightly)
 if(SWEEPPP_CHANNEL STREQUAL "release")
     set(SWEEPPP_APP_ID "sweeppp")
