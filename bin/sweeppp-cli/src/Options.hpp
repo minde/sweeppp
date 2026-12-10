@@ -101,7 +101,10 @@ struct Options {
     std::string configDir;
 
     /// serve
-    std::string listenAddress = "127.0.0.1";
+    /// Empty when --listen was not given: `serve` then listens on every
+    /// interface if there is a token and on loopback if there is not
+    /// (remote::resolveListenAddress).
+    std::string listenAddress;
     std::uint16_t port = 7332;
     std::string token;
     /// Record every run here, one .sweeps file per run and per rotation.

@@ -12,6 +12,11 @@ What changed in each release of Sweep++. The app shows the new entries as
   before, they shared one window from the lowest to the highest, and two
   narrow views far apart got little detail. Works with nodes and desktops not
   yet updated, which keep the single window.
+- **A node with a token listens on the network without being told to.**
+  `sweeppp-cli serve --token ...` with no `--listen` now accepts clients on
+  every interface; before, it answered only the machine it ran on, which from
+  the desktop looked like a node that was down. Without a token it still
+  listens on loopback only, and `--listen` is used as given.
 - **PlutoSDR.** The ADALM-PLUTO, over USB or by network address.
 - **Network devices.** Device → Connect to network device adds a PlutoSDR on
   the network, and keeps it listed under Network.
