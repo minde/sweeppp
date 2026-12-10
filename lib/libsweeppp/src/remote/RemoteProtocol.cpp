@@ -603,11 +603,25 @@ float chooseOrigin(const std::vector<float>& levels) noexcept {
     if (!any) {
         return -150.0F;
     }
-    // A step of headroom at both ends, then whole dB so consecutive keyframes
-    // of a steady spectrum pick the same origin and their bytes compare equal.
+    // The levels sit in the middle of the span, with what is left over shared
+    // above and below. The origin holds until the next keyframe, seconds away,
+    // and the spectrum moves meanwhile: a floor that drops by more than the
+    // room under it is drawn flat at the bottom of the scale. When the levels
+    // span more than the encoding does, it is the floor that gives.
     const float span = static_cast<float>(sweeps::kQuantSpanDb) - 2.0F;
-    const float origin = std::max(low - 1.0F, high + 1.0F - span);
+    const float spare = std::max(0.0F, span - (high - low));
+    const float origin = std::max(low - 1.0F - spare / 2.0F, high + 1.0F - span);
     return std::floor(origin);
+}
+
+bool fitsOrigin(const std::vector<float>& levels, float originDb) noexcept {
+    // The lowest and highest bytes are where a level beyond the span lands,
+    // so a level that would be stored as either may not be what it was.
+    const float lowest = originDb + 1.5F * static_cast<float>(sweeps::kDbPerStep);
+    const float highest = originDb + 254.5F * static_cast<float>(sweeps::kDbPerStep);
+    return std::ranges::all_of(levels, [&](float level) {
+        return !measured(level) || !std::isfinite(level) || (level >= lowest && level <= highest);
+    });
 }
 
 void quantise(const std::vector<float>& levels, float originDb, std::vector<std::uint8_t>& out) {

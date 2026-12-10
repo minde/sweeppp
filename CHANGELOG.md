@@ -37,6 +37,8 @@ What changed in each release of Sweep++. The app shows the new entries as
 
 - A narrow, fast sweep on a machine short of CPU no longer stops measuring
   while the display goes on showing the last spectrum it had.
+- A zoom window on a remote node no longer goes flat for a few seconds when
+  the noise floor drops; the same for the whole spectrum of a remote node.
 - A node whose saved run was damaged by a power cut starts sweeping the whole
   range instead of sitting idle.
 - A sweep with an impossible setting (an RBW a thousand times too fine, a
