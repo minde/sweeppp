@@ -44,6 +44,10 @@ What changed in each release of Sweep++. The app shows the new entries as
   display empty.
 - Settings files are written to disk before they replace the old ones, so a
   power cut does not leave an empty file.
+- A recording cut short in its first seconds or minutes is no longer an empty
+  file. It opens, and holds everything up to the last block of 256 lines the
+  node had finished; before, nothing reached the disk until about a megabyte
+  had built up.
 - A profile with its panel dividers at the very edge no longer stops the app
   on some Linux builds.
 

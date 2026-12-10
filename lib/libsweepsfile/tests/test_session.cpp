@@ -543,6 +543,85 @@ TEST_CASE("a truncated file still opens, recovering every complete tile") {
     }
 }
 
+TEST_CASE("a writer that is killed leaves a file a reader opens, with what it had finished") {
+    // What a kill leaves is whatever the writer had handed to the operating
+    // system, so each stage is read back here while the writer is still open
+    // and has closed nothing. The stream's buffer is a megabyte: left to fill
+    // on its own, the first of these files is empty and the second holds no
+    // tile.
+    const ScopedTempDir temp;
+    const std::filesystem::path path = temp.file("killed.sweeps");
+
+    WriterConfig config;
+    config.binsPerLine = 512;
+    auto writer = SessionWriter::create(path, config);
+    REQUIRE(writer.has_value());
+
+    SUBCASE("before its first frame: the header and the manifest") {
+        auto reader = SessionReader::open(path);
+        REQUIRE(reader.has_value());
+        CHECK((*reader)->summary().recoveredByScan);
+        CHECK((*reader)->summary().totalTiles == 0);
+        CHECK((*reader)->segments().empty());
+    }
+
+    SUBCASE("after its first frame: the segment it opened") {
+        const TestFrame frame = makeFrame(1'000'000'000, 90e6, 39062.5, 512, -90.0F);
+        REQUIRE((*writer)->writeFrame(frame.view()).has_value());
+
+        auto reader = SessionReader::open(path);
+        REQUIRE(reader.has_value());
+        REQUIRE((*reader)->segments().size() == 1);
+        CHECK((*reader)->segments()[0].grid.binCount == 512);
+    }
+
+    SUBCASE("after a tile's worth of frames: the tile, and every line in it") {
+        for (std::uint32_t i = 0; i < kTileLines; ++i) {
+            const TestFrame frame =
+                makeFrame(1'000'000'000 + i * 20'000'000ULL, 90e6, 39062.5, 512, -90.0F);
+            REQUIRE((*writer)->writeFrame(frame.view()).has_value());
+        }
+
+        auto reader = SessionReader::open(path);
+        REQUIRE(reader.has_value());
+        CHECK((*reader)->summary().recoveredByScan);
+        CHECK((*reader)->summary().totalTiles >= 1);
+        CHECK((*reader)->summary().totalLines == kTileLines);
+
+        // Whole to the last byte: nothing of a later record was left half out.
+        CHECK((*reader)->verify().has_value());
+    }
+}
+
+TEST_CASE("an event reaches the file within the flush interval, without a close") {
+    const ScopedTempDir temp;
+
+    const auto eventsOnDisk = [&](const char* name, double flushSeconds) {
+        const std::filesystem::path path = temp.file(name);
+        WriterConfig config;
+        config.flushSeconds = flushSeconds;
+        auto writer = SessionWriter::create(path, config);
+        REQUIRE(writer.has_value());
+
+        AnnotationData body;
+        body.text = "antenna moved";
+        REQUIRE((*writer)
+                    ->recordEvent(SessionEvent::of(SessionEvent::Kind::Annotation, 1'000'000'000,
+                                                   1'000'000'000, std::move(body)))
+                    .has_value());
+
+        auto reader = SessionReader::open(path);
+        REQUIRE(reader.has_value());
+        return (*reader)->events().size();
+    };
+
+    // No waiting at all: on disk as it is written.
+    CHECK(eventsOnDisk("at-once.sweeps", 0.0) == 1);
+    // An hour to wait, and none of it has passed: still in the buffer. This is
+    // the batching the buffer is there for, and what the interval bounds.
+    CHECK(eventsOnDisk("batched.sweeps", 3600.0) == 0);
+}
+
 TEST_CASE("a file with corrupt bytes stops at the damage rather than misreading it") {
     const ScopedTempDir temp;
     const std::filesystem::path path = temp.file("corrupt.sweeps");
