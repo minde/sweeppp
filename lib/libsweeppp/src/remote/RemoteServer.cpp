@@ -71,9 +71,11 @@ bool tokensMatch(std::string_view expected, std::string_view given) {
 namespace {
 
 /// sd_notify without libsystemd: a datagram to $NOTIFY_SOCKET, which systemd
-/// sets for Type=notify services. A no-op anywhere else.
+/// sets for Type=notify services. A no-op anywhere else -- and compiled only
+/// for Linux, the one place there is a systemd: SOCK_CLOEXEC and MSG_NOSIGNAL
+/// are not macOS's.
 void notifySystemd(std::string_view state) {
-#if !defined(_WIN32)
+#if defined(__linux__)
     const char* path = std::getenv("NOTIFY_SOCKET");
     if (path == nullptr || path[0] == '\0') {
         return;

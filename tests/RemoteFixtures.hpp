@@ -14,6 +14,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -41,6 +42,16 @@
 #include <vector>
 
 namespace sweeppp::testing {
+
+/// Writing to a socket the other end has closed must be an error, not a
+/// signal that ends the test run. Linux asks for that per send; macOS has no
+/// such flag, so there the signal is ignored for the whole process instead.
+#if defined(MSG_NOSIGNAL)
+inline constexpr int kNoSignal = MSG_NOSIGNAL;
+#else
+inline constexpr int kNoSignal = 0;
+inline const bool kSigpipeIgnored = (std::signal(SIGPIPE, SIG_IGN), true);
+#endif
 
 /// Two ports per process, so parallel test runs -- one process per test case
 /// under ctest -j -- do not collide: the node's, and the proxy's beside it.
@@ -248,8 +259,7 @@ public:
     bool sendBytes(std::span<const std::uint8_t> bytes) {
         std::size_t sent = 0;
         while (m_fd >= 0 && sent < bytes.size()) {
-            const ssize_t wrote =
-                ::send(m_fd, bytes.data() + sent, bytes.size() - sent, MSG_NOSIGNAL);
+            const ssize_t wrote = ::send(m_fd, bytes.data() + sent, bytes.size() - sent, kNoSignal);
             if (wrote <= 0) {
                 if (wrote < 0 && errno == EINTR) {
                     continue;
@@ -418,7 +428,7 @@ private:
         std::size_t sent = 0;
         while (sent < static_cast<std::size_t>(got)) {
             const ssize_t wrote =
-                ::send(to, buffer + sent, static_cast<std::size_t>(got) - sent, MSG_NOSIGNAL);
+                ::send(to, buffer + sent, static_cast<std::size_t>(got) - sent, kNoSignal);
             if (wrote <= 0) {
                 if (wrote < 0 && errno == EINTR) {
                     continue;

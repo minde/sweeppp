@@ -14,8 +14,6 @@ set(SWEEPPP_TEST_SOURCES
     test_plugin.cpp
     test_session.cpp
     test_profile.cpp
-    test_remote.cpp
-    test_remote_faults.cpp
     test_sweep.cpp
     test_theme.cpp
     test_toast.cpp
@@ -34,6 +32,13 @@ set(SWEEPPP_TEST_SOURCES
 # libsweepsfile's does, and goes through the loader it exercises -- so nothing
 # here depends on which plugins a build produced. `ReferenceFft.cpp` is the
 # transform that independence needs.
+
+# The remote link is POSIX sockets, and on Windows connecting reports that it
+# is not available there; its tests open real connections, so they are built
+# where there is a link to test.
+if(NOT WIN32)
+    list(APPEND SWEEPPP_TEST_SOURCES test_remote.cpp test_remote_faults.cpp)
+endif()
 
 add_executable(sweeppp-tests ${SWEEPPP_TEST_SOURCES})
 
