@@ -275,8 +275,11 @@ same point.
 
 ## Channels
 
-Every build is Sweep++ Nightly except the `release` preset, which sets
-`SWEEPPP_CHANNEL=release`; CI uses the release channel only for a `v*` tag.
+Every build from the tree is Sweep++, the release channel, with its settings
+in `~/.config/sweeppp`. This fork ships no packages, so there is no installed
+release for a tree build to stay clear of. The nightly channel is still
+there: pass `-DSWEEPPP_CHANNEL=nightly` to get it, as CI does for everything
+but a `v*` tag.
 
 |              | release                                                         | nightly                                                                                                 |
 |--------------|-----------------------------------------------------------------|---------------------------------------------------------------------------------------------------------|

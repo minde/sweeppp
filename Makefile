@@ -21,6 +21,23 @@ ifneq ($(JOBS),)
   BUILD_FLAGS = --parallel $(JOBS)
 endif
 
+# The code is C++23 and needs GCC 14 or newer. Ubuntu 24.04's default g++ is
+# 13, with 14 installed beside it as gcc-14/g++-14, so pick those when the
+# default is too old. A CC or CXX given on the command line or in the
+# environment is left alone. CMake reads these only when it first configures
+# a build directory.
+ifeq ($(shell uname -s),Linux)
+ifeq ($(origin CC)$(origin CXX),defaultdefault)
+  GXX_MAJOR := $(shell g++ -dumpversion 2>/dev/null | cut -d. -f1)
+  ifneq ($(GXX_MAJOR),)
+  ifeq ($(shell test $(GXX_MAJOR) -lt 14 && command -v gcc-14 g++-14 >/dev/null 2>&1 && echo old),old)
+    export CC  := gcc-14
+    export CXX := g++-14
+  endif
+  endif
+endif
+endif
+
 # Everything after the target name on the command line is passed through, so
 # `make sweep ARGS="--start 88M --stop 108M"` works.
 ARGS ?=
