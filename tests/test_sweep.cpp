@@ -6,10 +6,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <deque>
 #include <doctest/doctest.h>
 #include <filesystem>
 #include <format>
 #include <limits>
+#include <mutex>
 #include <sweeppp/backends/sdr/SyntheticDevice.hpp>
 #include <sweeppp/core/Clock.hpp>
 #include <sweeppp/core/EventBus.hpp>
@@ -21,6 +23,7 @@
 #include <sweeppp/sweep/SweepPlan.hpp>
 #include <sweeppp/sweep/SweepPreset.hpp>
 #include <thread>
+#include <utility>
 
 using namespace sweeppp;
 
@@ -835,6 +838,125 @@ TEST_CASE("a frame is stitched by its own centre, not by the current step" *
     // worth knowing when one of them fails.
     CAPTURE(bestPassCoverage);
     MESSAGE("best per-pass coverage: " << bestPassCoverage);
+}
+
+TEST_CASE("frames that arrive more than a pass late are still measured" *
+          doctest::skip(!kRealTimeSourceUsable)) {
+    // A machine short of CPU runs its pipeline behind. When it is further
+    // behind than one pass takes, the sweep has come round to a step again
+    // before that step's frames arrive. They used to be judged against the
+    // newer visit, read as captured before the radio had settled, and thrown
+    // away -- all of them, every pass. Nothing was measured, and the display
+    // went on showing the last spectrum it had, looking alive.
+    //
+    // The lateness is made here rather than waited for: every frame is held
+    // back for many passes on its way from the pipeline to the engine.
+    registerReferenceFftBackend();
+    registerBuiltinSdrDevices();
+
+    auto device = SdrDeviceManager::instance().open("synthetic", "");
+    REQUIRE(device.has_value());
+    REQUIRE((*device)->setParameter("sample_rate", SdrValue{2e6}).has_value());
+
+    // A few steps and no dwell: a pass of a few milliseconds.
+    SweepPlan plan;
+    plan.segments = {SweepSegment{.startHz = 88e6, .stopHz = 108e6}};
+    plan.sampleRate = 2e6;
+    plan.rbwHz = 50e3;
+    plan.applyMode(SweepMode::Fast);
+
+    FrameBus pipelineBus;
+    FrameBus sweptBus;
+    Telemetry telemetry;
+    EventBus events;
+
+    SweepEngine engine(sweptBus, telemetry, events);
+    REQUIRE(engine.configure(plan, backend(), **device).has_value());
+
+    static constexpr double kLateSeconds = 0.15;
+
+    struct LateRelay final : IFrameConsumer {
+        explicit LateRelay(SweepEngine& target) : engine(target) {}
+
+        void onFrame(const SpectrumFramePtr& frame) noexcept override {
+            const std::lock_guard lock(mutex);
+            held.emplace_back(monotonicNs() + secondsToNs(kLateSeconds), frame);
+        }
+        [[nodiscard]] std::string_view consumerName() const noexcept override { return "late"; }
+
+        void run(const std::stop_token& stop) {
+            while (!stop.stop_requested()) {
+                SpectrumFramePtr due;
+                {
+                    const std::lock_guard lock(mutex);
+                    if (!held.empty() && held.front().first <= monotonicNs()) {
+                        due = std::move(held.front().second);
+                        held.pop_front();
+                    }
+                }
+                if (due) {
+                    engine.onFrame(due);
+                } else {
+                    std::this_thread::sleep_for(std::chrono::microseconds(200));
+                }
+            }
+        }
+
+        SweepEngine& engine;
+        std::mutex mutex;
+        std::deque<std::pair<std::uint64_t, SpectrumFramePtr>> held;
+    } relay(engine);
+
+    pipelineBus.subscribe(&relay);
+
+    Pipeline pipeline(pipelineBus, telemetry, events);
+    REQUIRE(pipeline
+                .configure(backend(), PipelineConfig{.fftSize = engine.schedule().fftSize,
+                                                     .workerCount = 2,
+                                                     .targetFrameRate = 0.0})
+                .has_value());
+    pipeline.setTuning(88e6, 2e6, 2e6);
+    REQUIRE(pipeline
+                .start(**device, StreamConfig{.framesPerBlock = engine.schedule().fftSize,
+                                              .blockCount = 32,
+                                              .format = (*device)->nativeFormat()})
+                .has_value());
+    REQUIRE(engine.start(**device, pipeline).has_value());
+
+    std::jthread forwarder([&relay](const std::stop_token& stop) { relay.run(stop); });
+
+    // Long enough for the held frames to start arriving and for passes to
+    // complete after that. A pass must be far shorter than the delay, or the
+    // case is not the one being tested.
+    double bestPassCoverage = 0.0;
+    const std::uint64_t startedNs = monotonicNs();
+    const std::uint64_t until = startedNs + secondsToNs(1.5);
+    while (monotonicNs() < until) {
+        bestPassCoverage = std::max(bestPassCoverage, engine.lastPassCoverage());
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const double passSeconds = nsToSeconds(monotonicNs() - startedNs) /
+                               static_cast<double>(std::max<std::uint64_t>(engine.passCount(), 1));
+
+    forwarder.request_stop();
+    forwarder.join();
+    engine.stop();
+    pipeline.stop();
+
+    const SweepEngine::FrameAccounting frames = engine.frameAccounting();
+    CAPTURE(passSeconds);
+    CAPTURE(frames.stitched);
+    CAPTURE(frames.unsettled);
+    CAPTURE(bestPassCoverage);
+
+    REQUIRE(passSeconds * 2.0 < kLateSeconds);
+
+    // Before the fix: no frame stitched at all, and no pass measuring anything.
+    // Frames captured while a step really was settling are still discarded,
+    // and a busy host adds to those, so the bars sit well below the healthy
+    // figures (nearly every frame stitched, passes close to whole).
+    CHECK(frames.stitched > frames.unsettled);
+    CHECK(bestPassCoverage > 0.5);
 }
 
 TEST_CASE("coverage counts the bins the plan covers, not the gap between segments") {

@@ -15,6 +15,9 @@
 namespace sweeppp {
 namespace {
 
+/// Roughly how many step visits are remembered across the whole schedule.
+constexpr std::size_t kVisitHistoryBudget = 4096;
+
 /// What moving between two legs of the RF path costs, in seconds.
 ///
 /// Only what actually changes: two antennas on one switcher pay the relay's
@@ -176,7 +179,7 @@ Status SweepEngine::configure(const SweepPlan& plan, IFftBackend& backend, ISdrD
     }
 
     // The schedule and the grid it describes are swapped together, under the
-    // lock. onFrame indexes m_stepValidFromNs by a step found in
+    // lock. onFrame indexes m_stepVisits by a step found in
     // m_schedule.steps, so a reader that saw the new steps and the old vector
     // would index out of bounds. Refusing while running is what makes that
     // reasoning hold for the lock-free reads in onFrame as well.
@@ -189,9 +192,16 @@ Status SweepEngine::configure(const SweepPlan& plan, IFftBackend& backend, ISdrD
     m_gridWritten.assign(m_schedule.gridBinCount, 0);
     m_coveredBinCount = m_schedule.coveredBinCount();
     m_gridQuality.assign(m_schedule.gridBinCount, 0.0F);
-    // Zero means "this step has not been tuned to yet", so nothing is
+    // Empty means "this step has not been tuned to yet", so nothing is
     // stitched for it until a retune records a time.
-    m_stepValidFromNs.assign(m_schedule.steps.size(), 0);
+    //
+    // A short pass keeps many visits and a long one few. How far behind the
+    // pipeline can run is bounded in time, by its queue, so it is the pass of
+    // a handful of steps that comes round many times inside that delay.
+    m_visitsKept = std::clamp<std::size_t>(
+        kVisitHistoryBudget / std::max<std::size_t>(m_schedule.steps.size(), 1), 2, 64);
+    m_stepVisits.assign(m_schedule.steps.size() * m_visitsKept, StepVisit{});
+    m_stepVisitCount.assign(m_schedule.steps.size(), 0);
 
     m_gridConfig = AcquisitionConfig{};
     m_gridConfig.sampleRate = m_plan.sampleRate;
@@ -244,7 +254,8 @@ Status SweepEngine::start(ISdrDevice& device, Pipeline& pipeline) {
 
     {
         const std::lock_guard lock(m_gridMutex);
-        std::ranges::fill(m_stepValidFromNs, 0);
+        std::ranges::fill(m_stepVisits, StepVisit{});
+        std::ranges::fill(m_stepVisitCount, std::uint32_t{0});
         std::ranges::fill(m_grid, kUnmeasuredDbfs);
         std::ranges::fill(m_gridWritten, std::uint8_t{0});
         std::ranges::fill(m_gridQuality, 0.0F);
@@ -430,8 +441,8 @@ void SweepEngine::sweepLoop(std::stop_token stop) {
                     // buffers out of a rebuilt one are no more trustworthy
                     // than the first samples after a retune.
                     const std::lock_guard lock(m_gridMutex);
-                    m_stepValidFromNs[i] =
-                        retunedAtNs + secondsToNs(step.settleSeconds + switchSeconds);
+                    recordVisit(i, retunedAtNs,
+                                retunedAtNs + secondsToNs(step.settleSeconds + switchSeconds));
                 }
 
                 m_events.publish(RetuneEvent{.monotonicNs = retunedAtNs,
@@ -544,11 +555,13 @@ void SweepEngine::onFrame(const SpectrumFramePtr& frame) noexcept {
     // signal across this step's band -- a convincing-looking artefact.
     //
     // Compared per step rather than against a single global instant, because
-    // frames can arrive out of order with respect to retunes.
+    // frames can arrive out of order with respect to retunes, and against the
+    // visit the frame was captured in rather than the latest, because the
+    // sweep may have come round to this step again while the frame was still
+    // in the pipeline.
     {
         const std::lock_guard lock(m_gridMutex);
-        const std::uint64_t validFrom = m_stepValidFromNs[*stepIndex];
-        if (validFrom == 0 || frame->hostTimeNs < validFrom) {
+        if (!settledAt(*stepIndex, frame->hostTimeNs)) {
             m_unsettledFrames.fetch_add(1, std::memory_order_relaxed);
             return;
         }
@@ -579,6 +592,33 @@ void SweepEngine::onFrame(const SpectrumFramePtr& frame) noexcept {
     if (*stepIndex == m_currentStep.load(std::memory_order_acquire)) {
         m_stepSatisfied.store(true, std::memory_order_release);
     }
+}
+
+void SweepEngine::recordVisit(std::size_t stepIndex, std::uint64_t retunedAtNs,
+                              std::uint64_t validFromNs) {
+    const std::size_t slot = m_stepVisitCount[stepIndex] % m_visitsKept;
+    m_stepVisits[stepIndex * m_visitsKept + slot] =
+        StepVisit{.retunedAtNs = retunedAtNs, .validFromNs = validFromNs};
+    ++m_stepVisitCount[stepIndex];
+}
+
+bool SweepEngine::settledAt(std::size_t stepIndex, std::uint64_t hostTimeNs) const noexcept {
+    // The visit the frame was captured in is the latest one that had begun by
+    // then. A handful of slots, so a scan; they are not kept in order.
+    const StepVisit* captured = nullptr;
+    for (std::size_t slot = 0; slot < m_visitsKept; ++slot) {
+        const StepVisit& visit = m_stepVisits[stepIndex * m_visitsKept + slot];
+        if (visit.retunedAtNs == 0 || visit.retunedAtNs > hostTimeNs) {
+            continue;
+        }
+        if (captured == nullptr || visit.retunedAtNs > captured->retunedAtNs) {
+            captured = &visit;
+        }
+    }
+
+    // None: the step has not been tuned to yet, or the frame is older than
+    // every visit still remembered. Either way nothing says it was settled.
+    return captured != nullptr && hostTimeNs >= captured->validFromNs;
 }
 
 void SweepEngine::setStepObserver(StepObserver observer) {

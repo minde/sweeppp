@@ -35,6 +35,8 @@ What changed in each release of Sweep++. The app shows the new entries as
 
 ### Fixed
 
+- A narrow, fast sweep on a machine short of CPU no longer stops measuring
+  while the display goes on showing the last spectrum it had.
 - A node whose saved run was damaged by a power cut starts sweeping the whole
   range instead of sitting idle.
 - A sweep with an impossible setting (an RBW a thousand times too fine, a
