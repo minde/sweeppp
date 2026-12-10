@@ -99,6 +99,8 @@ Result<std::unique_ptr<SessionWriter>> SessionWriter::create(const fs::path& pat
     auto writer = std::unique_ptr<SessionWriter>(
         new SessionWriter(path, std::move(streamBuffer), std::move(stream), std::move(config)));
 
+    // writeManifest leaves the header and the manifest on disk, not in the
+    // stream's buffer: a session killed in its first second is still a session.
     if (auto written = writer->writeManifest(); !written) {
         return unexpected<Error>(written.error());
     }
@@ -144,6 +146,35 @@ Status SessionWriter::writeRecord(RecordType type, const std::vector<std::byte>&
     }
 
     m_bytesWritten += encoded.size() + payload.size();
+
+    // The buffer batches the small, frequent records -- a retune event per
+    // sweep step -- and nothing else. A record that carries the recording
+    // itself, or its structure, goes to the file as soon as it is whole, and
+    // the small ones follow within the flush interval. Left to fill on its own,
+    // a megabyte of buffer is minutes of a slow sweep that a kill or a power
+    // cut takes with it, and a file that was cut before the buffer first
+    // filled is empty: not even its header reached the disk.
+    const bool structural = type != RecordType::Event && type != RecordType::PluginData;
+    if (structural || flushDue()) {
+        return flushStream();
+    }
+    return ok();
+}
+
+bool SessionWriter::flushDue() const {
+    if (m_config.flushSeconds <= 0.0) {
+        return true;
+    }
+    return nsToSeconds(monotonicNs() - m_lastFlushNs) >= m_config.flushSeconds;
+}
+
+Status SessionWriter::flushStream() {
+    m_stream.flush();
+    m_lastFlushNs = monotonicNs();
+    if (!m_stream) {
+        return fail(ErrorCode::IoError, "could not flush {} at {} bytes", m_path.string(),
+                    m_bytesWritten.load());
+    }
     return ok();
 }
 

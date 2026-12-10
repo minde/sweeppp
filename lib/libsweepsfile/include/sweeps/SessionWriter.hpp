@@ -58,6 +58,19 @@ struct WriterConfig {
     /// Stop if the filesystem drops below this much free space. 0 disables.
     std::uint64_t minFreeBytes = 512ULL * 1024 * 1024;
 
+    /// The longest an event or a plugin record waits in memory before it is
+    /// handed to the operating system. 0 hands over every record as it is
+    /// written.
+    ///
+    /// Only those two wait. The header, the manifest, a segment's open and
+    /// close and every tile are handed over as they are written, whatever this
+    /// says, so what a killed writer leaves behind is a file a reader opens.
+    ///
+    /// Handed to the operating system, not forced to the medium: this survives
+    /// the process being killed. What survives the power going is then up to
+    /// the system's own write-back.
+    double flushSeconds = 1.0;
+
     std::string sessionName;
     std::string notes;
 
@@ -192,6 +205,11 @@ private:
     [[nodiscard]] Status writeRecord(RecordType type, const std::vector<std::byte>& payload);
     [[nodiscard]] Status writeManifest();
 
+    /// Whether the buffered records have waited as long as they are allowed to.
+    [[nodiscard]] bool flushDue() const;
+    /// Hands everything buffered to the operating system.
+    [[nodiscard]] Status flushStream();
+
     [[nodiscard]] Status openSegment(const AcquisitionConfig& config, const SegmentGrid& grid,
                                      std::uint64_t monotonicNs, std::uint64_t wallNs,
                                      std::string reason);
@@ -222,7 +240,8 @@ private:
     /// a bare pointer to this for its whole life. Records are small and
     /// frequent -- a retune event per sweep step -- and a large buffer turns
     /// that stream of tiny writes into occasional bulk ones, which is easier on
-    /// both the syscall path and the drive.
+    /// both the syscall path and the drive. It is emptied on a schedule rather
+    /// than left to fill: see writeRecord.
     std::unique_ptr<char[]> m_streamBuffer;
     std::ofstream m_stream;
     WriterConfig m_config;
@@ -237,6 +256,8 @@ private:
     /// Timestamp of the most recent frame written, which is what defines a
     /// segment's end -- see writeFrame.
     std::uint64_t m_lastFrameNs = 0;
+    /// When the stream was last flushed, on the monotonic clock.
+    std::uint64_t m_lastFlushNs = 0;
 
     bool m_closed = false;
     bool m_headerWritten = false;
