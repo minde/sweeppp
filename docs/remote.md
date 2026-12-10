@@ -410,6 +410,60 @@ the same spectrum and can change nothing on the node.
   token, and read-only is a choice the client makes, not something the node
   enforces.
 
+**Several nodes at once.** One Sweep++ window shows one node. To watch radios
+in three places, run the application three times, each with a settings folder
+of its own:
+
+```sh
+sweeppp --config-dir ~/.config/sweeppp-north &
+sweeppp --config-dir ~/.config/sweeppp-harbour &
+sweeppp --config-dir ~/.config/sweeppp-hill &
+```
+
+In each, the first time, **Connect to network device... → Sweep++ node** and
+give that site's address and token. From then on each window reopens its own
+node when started the same way.
+
+- **Why a folder each.** The folder holds the node's address and token, the
+  layout, the markers and the profiles. Three windows on one folder all read
+  the same settings and the last one closed overwrites the others. The folder
+  is created if it does not exist; name it after the site.
+- **Telling them apart.** The window title carries the radio and the node's
+  address (`HackRF Pro @ 100.101.102.103`), and the device panel's **Link**
+  line says the same.
+- **Each node is separate.** Its own controller, its own range and gains, its
+  own recording on its own disk. Nothing set in one window reaches another
+  node. One window per node may be the controller; open any of them
+  **Read-only** if someone else is driving that site.
+- **Recordings made on the desktop** go to the `sessions` folder inside each
+  window's own settings folder, so they are separate per site as well.
+- **Link usage adds up.** Each window has its own connection, so three nodes
+  cost three times the figures in [Bandwidth](#7-bandwidth), on the desktop's
+  side. Each node's own link carries only its own stream. On a weak link,
+  lower **Update rate** and **Resolution** in the windows you are not looking
+  at.
+- **A node per site, not a radio per window.** Each site runs its own node
+  (`sweeppp-cli serve`) with its own token; do not point two nodes at one
+  radio.
+- **Without the application.** `sweeppp-cli watch TOKEN@NODE` in three
+  terminals prints each site's passes and strongest signal, read-only, and is
+  the quickest check that all three are up.
+
+What separate windows do not give is one site compared with another: the same
+band from three places on one frequency axis, or one list of detections for
+all of them. The application holds one radio at a time, so that is not
+something a setting turns on.
+
+A launcher per site saves typing. On Linux, as
+`~/.local/share/applications/sweeppp-north.desktop`:
+
+```ini
+[Desktop Entry]
+Type=Application
+Name=Sweep++ North
+Exec=sh -c 'exec sweeppp --config-dir "$HOME/.config/sweeppp-north"'
+```
+
 **Device panel → "Remote link".** These settings are local to the laptop and
 control what the node sends you:
 
