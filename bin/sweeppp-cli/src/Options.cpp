@@ -591,8 +591,10 @@ OUTPUT
   -i, --input <path>       source .sweeps file for replay/info/extract
 
 SERVE
-  --listen <address>       default 127.0.0.1 -- exposing the node is deliberate;
-                           0.0.0.0 for every interface, or a VPN address
+  --listen <address>       where to accept clients. Default: every interface
+                           (0.0.0.0) when a --token is given, this machine
+                           only (127.0.0.1) when not. A VPN address keeps
+                           the node off every other network
   --port <n>               default 7332
   --token <secret>         required for any non-loopback listener
   --allow-no-token         listen beyond loopback without one anyway
@@ -634,7 +636,7 @@ EXAMPLES
   sweeppp-cli sweep --device bladerf --start 2300M --stop 3400M --flatten --spur-mask
 
   # A field node: HackRF, reachable over Tailscale, recording everything
-  sweeppp-cli serve --device hackrf --listen 0.0.0.0 --token s3cret \
+  sweeppp-cli serve --device hackrf --token s3cret \
       --record-dir ~/sweeps --autostart --start 70M --stop 6G --rbw 100k
 
   # A node watching three bands and nothing in between

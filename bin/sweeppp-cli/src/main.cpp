@@ -1495,12 +1495,15 @@ int runServe(const Options& options) {
                   : options.quiet ? LogLevel::Warn
                                   : LogLevel::Info);
 
-    if (!isLoopback(options.listenAddress) && options.token.empty() && !options.allowNoToken) {
+    const std::string listenAddress =
+        remote::resolveListenAddress(options.listenAddress, options.token);
+
+    if (!isLoopback(listenAddress) && options.token.empty() && !options.allowNoToken) {
         std::println(stderr,
                      "sweeppp-cli: listening on {} without --token would let anyone who can reach "
                      "it drive the radio. Give a --token, or --allow-no-token if the network "
                      "itself is private.",
-                     options.listenAddress);
+                     listenAddress);
         return 1;
     }
 
@@ -1509,17 +1512,16 @@ int runServe(const Options& options) {
                              "could control the node.");
         return 1;
     }
-    if (!options.watchToken.empty() && options.token.empty() &&
-        !isLoopback(options.listenAddress)) {
+    if (!options.watchToken.empty() && options.token.empty() && !isLoopback(listenAddress)) {
         std::println(stderr,
                      "sweeppp-cli: --watch-token without --token would leave control of "
                      "the node open to anyone who can reach {}. Give a --token as well.",
-                     options.listenAddress);
+                     listenAddress);
         return 1;
     }
 
     remote::ServerOptions serverOptions;
-    serverOptions.listenAddress = options.listenAddress;
+    serverOptions.listenAddress = listenAddress;
     serverOptions.port = options.port;
     serverOptions.token = options.token;
     serverOptions.watchToken = options.watchToken;
@@ -1554,8 +1556,17 @@ int runServe(const Options& options) {
     std::signal(SIGINT, handleInterrupt);
     std::signal(SIGTERM, handleInterrupt);
     if (!options.quiet) {
-        std::println(stderr, "sweeppp-cli: serving on {}:{}; Ctrl-C to stop", options.listenAddress,
+        std::println(stderr, "sweeppp-cli: serving on {}:{}; Ctrl-C to stop", listenAddress,
                      options.port);
+        if (options.listenAddress.empty() && !isLoopback(listenAddress)) {
+            std::println(stderr,
+                         "sweeppp-cli: that is every network this machine is on, since a "
+                         "--token was given and no --listen. The link is not encrypted: give "
+                         "--listen a VPN address to keep it to that network.");
+        } else if (options.listenAddress.empty()) {
+            std::println(stderr, "sweeppp-cli: only this machine can connect. Give a --token "
+                                 "to accept clients from the network.");
+        }
     }
     server.run(g_interrupted);
     if (server.watchdogTripped()) {

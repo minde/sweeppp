@@ -47,7 +47,7 @@ fail() {
 export XDG_CONFIG_HOME="$work/config" XDG_STATE_HOME="$work/state" XDG_CACHE_HOME="$work/cache"
 
 serve() {
-    "$cli" serve --device synthetic --port "$port" --token "$token" --autostart \
+    "$cli" serve --device synthetic --listen 127.0.0.1 --port "$port" --token "$token" --autostart \
         --record-dir "$work/recordings" --record-bins 2048 \
         --state-file "$work/run.toml" "$@" >>"$work/node.log" 2>&1 &
     node=$!

@@ -151,9 +151,13 @@ need the `sweeppp-cli` and `sweeppp` binaries from this fork.
 one is plugged in):
 
 ```sh
-sweeppp-cli serve --device synthetic --token test --autostart \
+sweeppp-cli serve --device synthetic --listen 127.0.0.1 --token test --autostart \
     --start 88M --stop 108M --rbw 50k --no-state
 ```
+
+`--listen 127.0.0.1` keeps this trial to the one machine. Without it a node
+that has a token accepts clients from the network, and `test` is not a token
+to do that with.
 
 **Terminal 2: watch what the node sends**, without the GUI:
 
@@ -590,6 +594,10 @@ oldest first, and never the one being written.
   set on any non-loopback listener.
 - **No token on an open listener is refused.** `serve` will not listen beyond
   loopback without `--token`, unless you explicitly add `--allow-no-token`.
+- **A token opens the node to the network.** With `--token` and no
+  `--listen`, the node listens on every interface, which on a field node
+  includes the 4G or Starlink side as well as the VPN. It says so when it
+  starts. To keep it to the VPN, give `--listen` the VPN address.
 - **No encryption.** Frames and the token travel in clear text, so run the link
   inside Tailscale/WireGuard. Do not expose port 7332 to the internet.
 - **Where the token is stored.** The desktop keeps the address, token included,
@@ -610,9 +618,9 @@ sweeppp-cli serve [options]
 | Option | Default | Meaning |
 |---|---|---|
 | `--device <spec>` | `synthetic` | The radio: `hackrf`, `hackrf:<serial>`, `rtlsdr`, ... |
-| `--listen <addr>` | `127.0.0.1` | Address to listen on. `0.0.0.0` means every interface. |
+| `--listen <addr>` | `0.0.0.0` with a token, `127.0.0.1` without | Address to listen on. `0.0.0.0` means every interface. Left out, a node with a `--token` accepts clients on every network the machine is on, and a node without one only from the machine itself. Give a VPN address to keep it to that network. |
 | `--port <n>` | `7332` | TCP port. |
-| `--token <secret>` | none | Required from clients. Mandatory unless listening on loopback. |
+| `--token <secret>` | none | Required from clients. Mandatory unless listening on loopback. Giving one is also what opens the node to the network when `--listen` is left out. |
 | `--allow-no-token` | | Listen beyond loopback without a token anyway. |
 | `--watch-token <secret>` | none | A second token whose holder can only watch. |
 | `--max-viewers <n>` | `8` | Read-only clients served at once; a further one is refused. `0` takes none. |
@@ -638,7 +646,7 @@ sweeppp-cli serve --device hackrf --listen 100.101.102.103 --token "$(cat ~/.swe
     --record-dir /var/lib/sweeppp/recordings
 
 # Waits for a desktop to tell it what to do; remembers it across reboots
-sweeppp-cli serve --device hackrf --listen 0.0.0.0 --token s3cret
+sweeppp-cli serve --device hackrf --token s3cret
 ```
 
 ### `sweeppp-cli watch`

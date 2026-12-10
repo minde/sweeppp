@@ -56,6 +56,17 @@ TEST_CASE("remote: endpoints parse with and without port and token") {
     CHECK_FALSE(parseEndpoint("host:http"));
 }
 
+TEST_CASE("remote: a node with a token listens on the network, one without only to itself") {
+    // Left out, the address follows the token.
+    CHECK(resolveListenAddress("", "s3cret") == "0.0.0.0");
+    CHECK(resolveListenAddress("", "") == "127.0.0.1");
+    // Given, it is used as it is, token or none.
+    CHECK(resolveListenAddress("127.0.0.1", "s3cret") == "127.0.0.1");
+    CHECK(resolveListenAddress("100.101.102.103", "s3cret") == "100.101.102.103");
+    CHECK(resolveListenAddress("0.0.0.0", "") == "0.0.0.0");
+    CHECK(resolveListenAddress("::1", "") == "::1");
+}
+
 TEST_CASE("remote: reduction keeps the peak of each group and skips unmeasured bins") {
     SpectrumFrame frame;
     frame.startHz = 100.0;

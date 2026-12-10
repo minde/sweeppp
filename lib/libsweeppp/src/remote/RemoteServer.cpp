@@ -806,6 +806,13 @@ Server::~Server() {
     }
 }
 
+std::string resolveListenAddress(std::string_view given, std::string_view token) {
+    if (!given.empty()) {
+        return std::string(given);
+    }
+    return token.empty() ? "127.0.0.1" : "0.0.0.0";
+}
+
 Status Server::open() {
     PluginManager::instance().setFrameBus(&m_displayBus);
     PluginManager::instance().attachEvents(m_events);

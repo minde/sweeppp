@@ -22,10 +22,20 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
 namespace sweeppp::remote {
+
+/// Where a node listens when it was not told where.
+///
+/// With a token, every interface: a token is given so that another machine
+/// can connect, and a node that then answers only itself looks broken from
+/// the desktop. Without one, loopback: a node anyone can reach and nobody has
+/// to prove anything to is not something to start by leaving an option out.
+/// An address that was given is used as it is.
+[[nodiscard]] std::string resolveListenAddress(std::string_view given, std::string_view token);
 
 struct ServerOptions {
     /// Loopback by default: exposing a radio is a decision, and the usual
