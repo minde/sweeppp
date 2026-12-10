@@ -171,13 +171,39 @@ private:
     /// Index of the step currently being collected. Read by the frame
     /// callback, written by the sweep thread.
     std::atomic<std::uint32_t> m_currentStep{0};
-    /// Per step, the instant after which its samples are trustworthy.
+    /// One stay at a step: when the radio was told to go there, and the
+    /// instant after which its samples are trustworthy. Zero means unused.
+    struct StepVisit {
+        std::uint64_t retunedAtNs = 0;
+        std::uint64_t validFromNs = 0;
+    };
+
+    /// The last few visits to each step, `m_visitsKept` slots a step, oldest
+    /// overwritten first. Guarded by m_gridMutex.
     ///
     /// Per step rather than one global value: frames can arrive out of order
     /// with respect to retunes, so a single "valid from now" would discard
     /// perfectly good data from an earlier step and admit unsettled data from
-    /// a later one. Guarded by m_gridMutex.
-    std::vector<std::uint64_t> m_stepValidFromNs;
+    /// a later one.
+    ///
+    /// Several visits rather than the latest: a frame is judged against the
+    /// visit it was captured in. On a machine short of CPU the pipeline runs
+    /// behind, and when it is further behind than one pass takes, the sweep
+    /// has come round to the step again before the frame arrives. Judged
+    /// against that newer visit, every frame reads as captured too early and
+    /// is thrown away, pass after pass: nothing is measured while the display
+    /// goes on showing the last thing that was.
+    std::vector<StepVisit> m_stepVisits;
+    /// How many visits each step has had, which is also where the next goes.
+    std::vector<std::uint32_t> m_stepVisitCount;
+    std::size_t m_visitsKept = 1;
+
+    void recordVisit(std::size_t stepIndex, std::uint64_t retunedAtNs, std::uint64_t validFromNs);
+    /// Whether a frame stamped `hostTimeNs` was captured after the step had
+    /// settled, in whichever remembered visit it belongs to. False for a frame
+    /// older than every remembered visit. Call with m_gridMutex held.
+    [[nodiscard]] bool settledAt(std::size_t stepIndex, std::uint64_t hostTimeNs) const noexcept;
+
     std::atomic<std::uint64_t> m_passId{1};
     std::atomic<double> m_measuredRate{0.0};
     std::atomic<std::uint64_t> m_frameSequence{0};

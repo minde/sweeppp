@@ -136,6 +136,59 @@ TEST_CASE("remote: frames survive encoding, compressed or not, keyframe or patch
     CHECK_FALSE(decodeFrame(encodeFrame(patch, false)));
 }
 
+TEST_CASE("remote: the level scale of a frame leaves room for the levels to move") {
+    // A noise floor around -50 dBFS with one strong signal: what a zoom
+    // window on a quiet band holds.
+    std::vector<float> levels;
+    for (int i = 0; i < 43; ++i) {
+        levels.push_back(-50.0F - static_cast<float>(i % 7));
+    }
+    levels[20] = -13.0F;
+    levels[5] = kUnmeasuredDbfs;
+
+    const float origin = chooseOrigin(levels);
+    CHECK(fitsOrigin(levels, origin));
+
+    // The floor drops 20 dB before the next keyframe -- fewer captures
+    // averaged at each step, an antenna pulled -- and the signal rises 20.
+    // Each bin is still told from its neighbour: with a dB of room under the
+    // lowest level, as there was, all of this floor became one flat line.
+    std::vector<float> moved = levels;
+    for (float& level : moved) {
+        if (measured(level)) {
+            level += level > -40.0F ? 20.0F : -20.0F;
+        }
+    }
+    CHECK(fitsOrigin(moved, origin));
+    std::vector<std::uint8_t> bytes;
+    quantise(moved, origin, bytes);
+    for (std::size_t i = 0; i < moved.size(); ++i) {
+        if (measured(moved[i])) {
+            CHECK(sweeps::dequantiseDb(bytes[i], origin) ==
+                  doctest::Approx(moved[i]).epsilon(0.01));
+        }
+    }
+    CHECK_FALSE(sweeps::isMeasured(bytes[5]));
+
+    // Further than the scale reaches, either way, is noticed, so the node
+    // sends a keyframe with a scale of its own instead of a patch.
+    std::vector<float> fallen = levels;
+    fallen[3] = origin - 4.0F;
+    CHECK_FALSE(fitsOrigin(fallen, origin));
+    std::vector<float> risen = levels;
+    risen[3] = origin + static_cast<float>(sweeps::kQuantSpanDb) + 4.0F;
+    CHECK_FALSE(fitsOrigin(risen, origin));
+    // What was never measured is not a level and is on every scale.
+    CHECK(fitsOrigin(std::vector<float>(8, kUnmeasuredDbfs), origin));
+
+    // Levels wider apart than the encoding spans: the peak is kept.
+    std::vector<float> wide{-170.0F, -100.0F, -5.0F};
+    const float wideOrigin = chooseOrigin(wide);
+    quantise(wide, wideOrigin, bytes);
+    CHECK(sweeps::dequantiseDb(bytes[2], wideOrigin) == doctest::Approx(-5.0).epsilon(0.01));
+    CHECK_FALSE(fitsOrigin(wide, wideOrigin));
+}
+
 TEST_CASE("remote: a profile round-trips through a table") {
     Profile profile;
     profile.name = "field";

@@ -276,9 +276,16 @@ struct Reduced {
                              double toHz = 0.0);
 
 /// An origin that keeps every measured level of `levels` inside the 127.5 dB
-/// the byte encoding spans, favouring the top: a clipped peak is a wrong
-/// reading, a clipped floor is a floor drawn half a dB high.
+/// the byte encoding spans, with room on both sides for the levels to move
+/// before the next keyframe picks again. When they span more than the
+/// encoding does it favours the top: a clipped peak is a wrong reading, a
+/// clipped floor is a floor drawn high.
 [[nodiscard]] float chooseOrigin(const std::vector<float>& levels) noexcept;
+
+/// Whether every measured level of `levels` is stored as itself against
+/// `originDb`, none of them pinned to either end of the span. When this is
+/// false the grid needs a keyframe with an origin of its own.
+[[nodiscard]] bool fitsOrigin(const std::vector<float>& levels, float originDb) noexcept;
 
 void quantise(const std::vector<float>& levels, float originDb, std::vector<std::uint8_t>& out);
 

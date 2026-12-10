@@ -42,6 +42,8 @@ constexpr std::uint64_t kSilenceLimitNs = 30'000'000'000ULL;
 /// patch chain is only as good as the origin it was quantised against, and
 /// the spectrum's range drifts.
 constexpr std::uint64_t kKeyframeIntervalNs = 4'000'000'000ULL;
+/// The soonest after a keyframe that levels leaving its scale bring another.
+constexpr std::uint64_t kRescaleIntervalNs = 500'000'000ULL;
 
 bool sameConfig(const AcquisitionConfig& a, const AcquisitionConfig& b) {
     return !a.gridDiffers(b) && a.gains == b.gains && a.deviceId == b.deviceId &&
@@ -540,7 +542,16 @@ private:
 
             const bool sameGrid = shadow.size() == reduced.levels.size() &&
                                   startHz == reduced.startHz && binWidthHz == reduced.binWidthHz;
-            const bool keyframe = !sameGrid || nowNs - lastKeyframeNs >= kKeyframeIntervalNs;
+            // Also when a level has moved off the scale the last keyframe
+            // chose: sent as a patch it would arrive pinned to the end of
+            // that scale, and stay there until the next keyframe came round.
+            // Not at every frame, though: levels no scale holds (wider apart
+            // than the encoding spans) must not turn every patch into a
+            // keyframe on a link that is slow to begin with.
+            const std::uint64_t sinceKeyframeNs = nowNs - lastKeyframeNs;
+            const bool offScale =
+                sinceKeyframeNs >= kRescaleIntervalNs && !fitsOrigin(reduced.levels, origin);
+            const bool keyframe = !sameGrid || sinceKeyframeNs >= kKeyframeIntervalNs || offScale;
             out.originDb = keyframe ? chooseOrigin(reduced.levels) : origin;
             quantise(reduced.levels, out.originDb, quantised);
 
