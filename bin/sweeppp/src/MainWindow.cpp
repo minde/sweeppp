@@ -414,19 +414,18 @@ void MainWindow::draw() {
 
     // A remote node sends the part of the span on screen at its own
     // resolution, so zooming in shows real detail: tell it what that part is.
-    // The union of the panels, as one window -- the node sends one.
+    // A window per panel, so two panels on distant bands each get their own
+    // detail and none is spent on what lies between them; the client joins
+    // the ones that overlap.
     if (remote::RemoteDevice* node = m_state.remoteDevice(); node != nullptr) {
-        double lowHz = 0.0;
-        double highHz = 0.0;
+        std::vector<remote::ViewWindow> views;
         for (const PanelView& panel : m_state.view().layout.panels) {
             const FrequencySpan range = panelRange(panel);
-            if (!range.valid()) {
-                continue;
+            if (range.valid()) {
+                views.push_back({.fromHz = range.startHz, .toHz = range.stopHz});
             }
-            lowHz = highHz > lowHz ? std::min(lowHz, range.startHz) : range.startHz;
-            highHz = std::max(highHz, range.stopHz);
         }
-        node->setView(lowHz, highHz);
+        node->setViews(std::move(views));
     }
 
     // Once a frame, for every panel: each pushes these unless it is paused.

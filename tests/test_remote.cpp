@@ -197,6 +197,99 @@ TEST_CASE("remote: detail flags and the source bin width cross the wire") {
     REQUIRE(decoded);
     CHECK_FALSE(decoded->detail);
     CHECK(decoded->hasDetail);
+    // No window named, as from a node that knows of one: the first.
+    CHECK(decoded->detailMask == 1);
+}
+
+TEST_CASE("remote: a frame says which zoom window it is, and which windows go with it") {
+    QuantisedFrame frame;
+    frame.startHz = 1e9;
+    frame.binWidthHz = 50e3;
+    frame.gridBins = 3;
+    frame.levels = {10, 20, 30};
+
+    frame.detail = true;
+    for (std::uint8_t index = 0; index < kMaxDetailWindows; ++index) {
+        frame.detailIndex = index;
+        for (const bool compress : {false, true}) {
+            auto decoded = decodeFrame(encodeFrame(frame, compress));
+            REQUIRE(decoded);
+            CHECK(decoded->detail);
+            CHECK(decoded->detailIndex == index);
+            CHECK(decoded->levels == frame.levels);
+        }
+    }
+
+    frame.detail = false;
+    frame.detailIndex = 0;
+    frame.hasDetail = true;
+    for (const std::uint8_t mask : {0b0001, 0b0101, 0b1010, 0b1111}) {
+        frame.detailMask = mask;
+        auto decoded = decodeFrame(encodeFrame(frame, false));
+        REQUIRE(decoded);
+        CHECK(decoded->hasDetail);
+        CHECK(decoded->detailMask == mask);
+        CHECK(decoded->keyframe);
+    }
+
+    // Neither means anything on a frame that is neither, and nothing leaks
+    // into the flags the rest of the frame is read by.
+    frame.hasDetail = false;
+    frame.detailMask = 0b1111;
+    frame.passComplete = true;
+    auto plain = decodeFrame(encodeFrame(frame, false));
+    REQUIRE(plain);
+    CHECK_FALSE(plain->hasDetail);
+    CHECK_FALSE(plain->detail);
+    CHECK(plain->detailMask == 0);
+    CHECK(plain->passComplete);
+}
+
+TEST_CASE("remote: panel ranges become at most four windows, nearest joined first") {
+    using Views = std::vector<ViewWindow>;
+
+    CHECK(mergeViews({}).empty());
+    // Not windows: empty, backwards, or not numbers.
+    CHECK(mergeViews({{0.0, 0.0}, {5e6, 4e6}, {std::nan(""), 1e6}, {1e6, HUGE_VAL}}).empty());
+
+    // In frequency order, whatever order the panels are in.
+    CHECK(mergeViews({{900e6, 950e6}, {100e6, 110e6}}) == Views{{100e6, 110e6}, {900e6, 950e6}});
+
+    // Overlapping, touching and nested ranges are one window.
+    CHECK(mergeViews({{100e6, 120e6}, {110e6, 130e6}}) == Views{{100e6, 130e6}});
+    CHECK(mergeViews({{100e6, 120e6}, {120e6, 130e6}}) == Views{{100e6, 130e6}});
+    CHECK(mergeViews({{100e6, 200e6}, {120e6, 130e6}}) == Views{{100e6, 200e6}});
+    CHECK(mergeViews({{100e6, 110e6}, {100e6, 110e6}}) == Views{{100e6, 110e6}});
+
+    // Four fit as they are.
+    const Views four{{100e6, 110e6}, {200e6, 210e6}, {300e6, 310e6}, {400e6, 410e6}};
+    CHECK(mergeViews(four) == four);
+
+    // A fifth: the two with the least between them are joined, here the pair
+    // 5 MHz apart, and the rest are left alone.
+    CHECK(mergeViews(
+              {{100e6, 110e6}, {200e6, 210e6}, {215e6, 220e6}, {300e6, 310e6}, {400e6, 410e6}}) ==
+          Views{{100e6, 110e6}, {200e6, 220e6}, {300e6, 310e6}, {400e6, 410e6}});
+
+    // Many more than fit still come out as four, covering every one.
+    Views many;
+    for (int i = 0; i < 40; ++i) {
+        many.push_back({1e9 + i * 10e6, 1e9 + i * 10e6 + 1e6});
+    }
+    const Views merged = mergeViews(many);
+    CHECK(merged.size() == kMaxDetailWindows);
+    for (const ViewWindow& view : many) {
+        CHECK(std::ranges::any_of(merged, [&](const ViewWindow& window) {
+            return window.fromHz <= view.fromHz && window.toHz >= view.toHz;
+        }));
+    }
+    for (std::size_t i = 1; i < merged.size(); ++i) {
+        CHECK(merged[i].fromHz > merged[i - 1].toHz);
+    }
+
+    // A limit of one is the range covering everything, which is what a node
+    // from before several windows is sent.
+    CHECK(mergeViews(four, 1) == Views{{100e6, 410e6}});
 }
 
 TEST_CASE("remote: saved settings of another radio are skipped, not forced on this one") {
@@ -291,20 +384,20 @@ TEST_CASE("remote: a node streams its sweep to a client, end to end") {
             double binWidthHz = 0.0;
             collector.clear();
             (void)waitUntil(40s, [&] {
-                const SpectrumFramePtr pass = collector.waitForPass(8s, 88e6);
+                const SpectrumFramePtr next = collector.waitForPass(8s, 88e6);
                 collector.clear();
-                if (pass == nullptr) {
+                if (next == nullptr) {
                     return false;
                 }
-                if (seen.size() != pass->binsDbfs.size()) {
-                    seen.assign(pass->binsDbfs.size(), kUnmeasuredDbfs);
-                    startHz = pass->startHz;
-                    binWidthHz = pass->binWidthHz;
+                if (seen.size() != next->binsDbfs.size()) {
+                    seen.assign(next->binsDbfs.size(), kUnmeasuredDbfs);
+                    startHz = next->startHz;
+                    binWidthHz = next->binWidthHz;
                 }
                 bool complete = true;
                 for (std::size_t i = 0; i < seen.size(); ++i) {
-                    if (measured(pass->binsDbfs[i])) {
-                        seen[i] = pass->binsDbfs[i];
+                    if (measured(next->binsDbfs[i])) {
+                        seen[i] = next->binsDbfs[i];
                     }
                     const double hz = startHz + binWidthHz * static_cast<double>(i);
                     complete = complete && (hz < lowHz || hz >= highHz || measured(seen[i]));
@@ -326,6 +419,11 @@ TEST_CASE("remote: a node streams its sweep to a client, end to end") {
         // steps of each pass and skips the rest.
         const double lowHz = 88.5e6;
         const double highHz = 91.5e6;
+        // And two narrower windows inside it with a gap between, for the
+        // check on several windows further down.
+        const int firstBefore = detailIn(88.3e6, 89.7e6);
+        const int gapBefore = detailIn(89.8e6, 90.2e6);
+        const int secondBefore = detailIn(90.3e6, 91.7e6);
         const int before = detailIn(lowHz, highHz);
         const std::size_t coarseBins = gridBins;
         REQUIRE(before > 0);
@@ -334,6 +432,25 @@ TEST_CASE("remote: a node streams its sweep to a client, end to end") {
         const int after = detailIn(lowHz, highHz);
         INFO("distinct neighbours in the window: before ", before, ", after ", after);
         CHECK(after > before * 2);
+        CHECK(gridBins == coarseBins);
+
+        // Two panels on two parts of the span: each gets the node's own bins,
+        // and what lies between them stays as coarse as the overview.
+        REQUIRE(firstBefore > 0);
+        REQUIRE(secondBefore > 0);
+        (*device)->setViews({{90.3e6, 91.7e6}, {88.3e6, 89.7e6}});
+        std::this_thread::sleep_for(1500ms);
+        const int firstAfter = detailIn(88.3e6, 89.7e6);
+        const int secondAfter = detailIn(90.3e6, 91.7e6);
+        const int gapAfter = detailIn(89.8e6, 90.2e6);
+        INFO("first ", firstBefore, " -> ", firstAfter, ", second ", secondBefore, " -> ",
+             secondAfter, ", between ", gapBefore, " -> ", gapAfter);
+        // By half as much again at least. The overview here has a third of
+        // the node's bins, and neighbouring bins of noise are sometimes equal
+        // at half a decibel a step, so the count is not a clean three times.
+        CHECK(firstAfter * 2 > firstBefore * 3);
+        CHECK(secondAfter * 2 > secondBefore * 3);
+        CHECK(gapAfter <= gapBefore + 1);
         CHECK(gridBins == coarseBins);
         (*device)->setView(0.0, 0.0);
 

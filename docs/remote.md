@@ -486,10 +486,17 @@ the node's own resolution. The desktop lays the two together:
   4096 bins, the overview is one bin per 1.5 MHz. Zoom into 2.4 – 2.5 GHz and
   that window comes at the node's 133 kHz bins, while the rest stays at
   overview resolution.
-- The window follows the union of all panels, and is sent once the view holds
-  still for 0.3 s, so a pan or a zoom does not flood the link.
-- It costs one more frame per update, up to the resolution setting in size,
-  and only while zoomed in.
+- Each panel has a window of its own, so two panels on bands far apart are
+  both sharp and nothing is spent on what lies between them. Panels whose
+  ranges overlap share one. The node serves four windows; with more panels
+  than that on separate ranges, the two nearest share one.
+- The windows are sent once the view holds still for 0.3 s, so a pan or a
+  zoom does not flood the link.
+- Each window costs one more frame per update, up to the resolution setting
+  in size, and only while zoomed in. Four zoomed panels on a weak link are
+  four times that: lower **Resolution**, or close a panel.
+- A node not yet updated serves one window, covering all the panels, as
+  before.
 - The grid the desktop publishes stays the same size whether you are zoomed
   or not (the node's resolution, at most 131,072 bins), so the waterfall does
   not reset when you zoom. Older waterfall lines keep the resolution they
@@ -737,7 +744,7 @@ After a controller's `run`, `stop` or `set`, every client is sent the State.
 | `detach` | | Stop streaming to this client; the node keeps running. |
 | `stop` | | Stop the node's run. |
 | `set` | `key`, `value` | Set one radio setting. A setting that needs a stopped stream cycles the run. `sample_rate` on a sweep updates the plan. |
-| `stream` | `max_fps`, `max_bins`, `compress`, `partials`, `view_from`, `view_to` | This client's frame preferences. `view_from`/`view_to` is the window on screen; zero width means none. |
+| `stream` | `max_fps`, `max_bins`, `compress`, `partials`, `views`, `view_from`, `view_to` | This client's frame preferences. `views` is the windows on screen, a list of `[from, to]` pairs in Hz, at most four; the node joins overlapping ones, and the nearest when there are more. `view_from`/`view_to` is one window, read when `views` is absent; a client sends both, the pair covering all its windows, so a node from before `views` still serves it. No window, or zero width, means none. |
 
 **Frame payload:**
 
@@ -747,7 +754,10 @@ u64  sequence           the node's frame sequence
 u64  wallTimeNs         when it was measured (Unix epoch)
 u64  sweepPass
 u32  sweepStep
-u8   flags              bit 0 passComplete, bit 1 keyframe, bit 2 detail, bit 3 hasDetail
+u8   flags              bit 0 passComplete, bit 1 keyframe, bit 2 detail, bit 3 hasDetail,
+                        bits 4-7: on a detail frame, which window (0-3); on an overview
+                        with hasDetail, a bit per window that has detail (none set,
+                        from an older node, means window 0)
 f64  startHz            first bin of the (reduced) grid
 f64  binWidthHz         bin spacing of the (reduced) grid
 f64  sourceBinWidthHz   bin spacing on the node before reduction
@@ -790,6 +800,14 @@ u8[dataBytes]           levels
   is upsampled by repetition, and the detail is laid over the bins it fully
   covers. Each published bin is the peak of the received bins it overlaps.
   Without hasDetail the client drops the detail and shows the overview alone.
+- **Several zoom windows.** A client with panels on different parts of the
+  span sends a window for each in `views`, and the node keeps a detail grid
+  per window, up to four, each at up to `max_bins`. A detail frame says which
+  window it is in the upper bits of the flags, and the overview says which
+  windows have detail, so the client lays over exactly those and drops one the
+  node has stopped sending. The bits were zero before, which reads as the
+  first window: no protocol version changed, and an old client or an old node
+  on either end gets the single window it always had.
 - **Flow control.** The client sends an Ack for every Frame as soon as it
   arrives. The node keeps at most `kFramesInFlight` = 3 frames
   unacknowledged. While the window is full it sends nothing, and when an Ack
@@ -932,9 +950,8 @@ remote mode was written.
 - **The link is not encrypted.** Use a VPN. Native TLS would be the next step.
 - **POSIX only.** The node and the desktop client work on Linux (and should on
   macOS). The Windows desktop has no socket code yet; connecting reports that.
-- **One zoom window.** Several panels zoomed into different places share
-  one window: the span from the lowest to the highest. Two narrow views far
-  apart therefore get little extra detail.
+- **Four zoom windows.** Panels zoomed into different places get a window
+  each, up to four. With more, the two nearest share one, and so on.
 - **No audio or demodulation.** For listening to a signal the node found, run
   [OpenWebRX+](https://github.com/luarvique/openwebrx) on the node alongside it
   (stop `sweeppp-node` while OpenWebRX holds the HackRF, since only one program
