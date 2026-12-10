@@ -422,6 +422,10 @@ still open** (`sweeps info <file>`).
 | Heat | Run stage A.4 with the case closed in the warmest place it will be used | No USB dropouts, temperature below the limit `doctor` warns at |
 | Low supply voltage | If it runs from a battery or a long cable, run at the lowest voltage expected | No radio dropouts; a marginal supply shows as USB resets |
 
+A recording the node started only seconds ago has a header and no line yet,
+and `sweeps info` cannot read it until its first line is written; leave the
+newest file out of the check for the first minute after a restart.
+
 After a power cut, the file that was being written may have a torn last
 record. `sweeps info` reads it and `sweeps verify` reports the damage; that is
 expected for that one file. Every file closed before the cut must pass
@@ -435,8 +439,11 @@ recovery is one command.
 The node, in its deployed form, on the real link, left alone.
 
 1. Note the starting point: `systemctl show sweeppp-node -p NRestarts`, the
-   time, and the memory line of `systemctl status sweeppp-node` after the
-   first hour.
+   time, and after the first hour the node's own memory:
+   `grep RssAnon /proc/$(systemctl show sweeppp-node -p MainPID --value)/status`.
+   Not the memory line of `systemctl status`: that one also counts the file
+   cache of the recordings being written, and climbs by hundreds of megabytes
+   an hour on a node that is leaking nothing.
 2. Connect a desktop and leave both for **at least 72 hours**; a week is
    better. On another machine leave a watcher running with its output kept:
 
@@ -452,7 +459,8 @@ The node, in its deployed form, on the real link, left alone.
    - `NRestarts` has grown by the number of drills that restart the node.
      Every other restart needs explaining from the journal.
    - `journalctl -u sweeppp-node` has no watchdog message outside a drill.
-   - The node's memory use is where it was after the first hour.
+   - The node's own memory (`RssAnon`, as above) is where it was after the
+     first hour.
    - The `watch` log has passes for the whole period, with gaps only at the
      drills.
    - Every recording file opens, and the files cover the whole period.
