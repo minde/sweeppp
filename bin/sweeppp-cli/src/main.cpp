@@ -2036,6 +2036,13 @@ int runWatch(const Options& options) {
     }
     std::println("connected read-only: {}  node {}", (*device)->info().label,
                  (*device)->nodeRunning() ? "running" : "stopped");
+    // The connect-time notice says the same thing as the line above; it is
+    // there for the desktop, which has no such line.
+    (void)(*device)->takeNotices();
+    if (!(*device)->nodeRunning()) {
+        std::println("nothing is sweeping on this node yet; passes will show here once "
+                     "a controller starts it");
+    }
 
     FrameBus bus;
     PassPrinter printer(**device);
