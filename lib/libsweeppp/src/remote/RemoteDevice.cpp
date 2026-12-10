@@ -613,23 +613,30 @@ void RemoteDevice::sendStreamPrefs() {
         control.insert_or_assign("max_bins", m_maxBins);
         control.insert_or_assign("compress", m_compress);
         control.insert_or_assign("partials", m_partials);
-        control.insert_or_assign("view_from", m_viewFromHz);
-        control.insert_or_assign("view_to", m_viewToHz);
-        m_viewSentFromHz = m_viewFromHz;
-        m_viewSentToHz = m_viewToHz;
+        // Every window for a node that serves several, and the one range
+        // covering them all for a node that knows of one: it reads these two
+        // keys and passes over `views`.
+        ::toml::array views;
+        for (const ViewWindow& view : m_views) {
+            views.push_back(::toml::array{view.fromHz, view.toHz});
+        }
+        control.insert_or_assign("views", std::move(views));
+        control.insert_or_assign("view_from", m_views.empty() ? 0.0 : m_views.front().fromHz);
+        control.insert_or_assign("view_to", m_views.empty() ? 0.0 : m_views.back().toHz);
+        m_viewsSent = m_views;
     }
     (void)sendControl(control);
 }
 
 void RemoteDevice::setView(double fromHz, double toHz) {
-    if (!(toHz > fromHz)) {
-        fromHz = 0.0;
-        toHz = 0.0;
-    }
+    setViews({ViewWindow{.fromHz = fromHz, .toHz = toHz}});
+}
+
+void RemoteDevice::setViews(std::vector<ViewWindow> views) {
+    views = mergeViews(std::move(views));
     const std::lock_guard lock(m_mutex);
-    if (fromHz != m_viewFromHz || toHz != m_viewToHz) {
-        m_viewFromHz = fromHz;
-        m_viewToHz = toHz;
+    if (views != m_views) {
+        m_views = std::move(views);
         m_viewChangedNs = monotonicNs();
     }
 }
@@ -799,8 +806,9 @@ void RemoteDevice::handleFrame(const QuantisedFrame& frame) {
     if (frame.detail) {
         // Kept until the overview cut from the same spectrum arrives -- it is
         // sent right after -- which is what gets drawn.
-        if (!m_detail.apply(frame)) {
-            m_detail.valid = false;
+        Grid& detail = m_details[frame.detailIndex % m_details.size()];
+        if (!detail.apply(frame)) {
+            detail.valid = false;
         }
         return;
     }
@@ -839,9 +847,16 @@ void RemoteDevice::handleFrame(const QuantisedFrame& frame) {
         spectrum->binsDbfs.assign(bins, kUnmeasuredDbfs);
         resamplePeak(m_overview.startHz, m_overview.binWidthHz, overview.data(), overview.size(),
                      spectrum->startHz, binWidthHz, spectrum->binsDbfs.data(), bins, false);
-        if (frame.hasDetail && m_detail.valid && m_detail.generation == m_overview.generation) {
-            const std::vector<float> detail = m_detail.dequantised();
-            resamplePeak(m_detail.startHz, m_detail.binWidthHz, detail.data(), detail.size(),
+        // Each window the node says belongs with this overview; one it has
+        // stopped sending is left out, however recent this client's copy.
+        for (std::size_t i = 0; frame.hasDetail && i < m_details.size(); ++i) {
+            const Grid& window = m_details[i];
+            if ((frame.detailMask & (1U << i)) == 0 || !window.valid ||
+                window.generation != m_overview.generation) {
+                continue;
+            }
+            const std::vector<float> detail = window.dequantised();
+            resamplePeak(window.startHz, window.binWidthHz, detail.data(), detail.size(),
                          spectrum->startHz, binWidthHz, spectrum->binsDbfs.data(), bins, true);
         }
     }
@@ -909,7 +924,9 @@ void RemoteDevice::linkLoop(std::stop_token stop) {
             }
             m_connected.store(true);
             m_overview.valid = false;
-            m_detail.valid = false;
+            for (Grid& detail : m_details) {
+                detail.valid = false;
+            }
             lastHeardNs = monotonicNs();
             rateWindowNs = lastHeardNs;
             rateWindowBytes = 0;
@@ -961,8 +978,7 @@ void RemoteDevice::linkLoop(std::stop_token stop) {
         bool viewDue = false;
         {
             const std::lock_guard lock(m_mutex);
-            viewDue = (m_viewFromHz != m_viewSentFromHz || m_viewToHz != m_viewSentToHz) &&
-                      now - m_viewChangedNs >= 300'000'000ULL;
+            viewDue = m_views != m_viewsSent && now - m_viewChangedNs >= 300'000'000ULL;
         }
         if (viewDue) {
             sendStreamPrefs();

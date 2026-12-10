@@ -508,6 +508,35 @@ Result<Endpoint> parseEndpoint(std::string_view text) {
 
 // ---- frames -----------------------------------------------------------------
 
+std::vector<ViewWindow> mergeViews(std::vector<ViewWindow> views, std::size_t limit) {
+    std::erase_if(views, [](const ViewWindow& view) {
+        return !std::isfinite(view.fromHz) || !std::isfinite(view.toHz) ||
+               !(view.toHz > view.fromHz);
+    });
+    std::ranges::sort(views, {}, &ViewWindow::fromHz);
+
+    std::vector<ViewWindow> merged;
+    for (const ViewWindow& view : views) {
+        if (!merged.empty() && view.fromHz <= merged.back().toHz) {
+            merged.back().toHz = std::max(merged.back().toHz, view.toHz);
+        } else {
+            merged.push_back(view);
+        }
+    }
+    while (merged.size() > std::max<std::size_t>(limit, 1)) {
+        std::size_t closest = 0;
+        for (std::size_t i = 1; i + 1 < merged.size(); ++i) {
+            if (merged[i + 1].fromHz - merged[i].toHz <
+                merged[closest + 1].fromHz - merged[closest].toHz) {
+                closest = i;
+            }
+        }
+        merged[closest].toHz = merged[closest + 1].toHz;
+        merged.erase(merged.begin() + static_cast<std::ptrdiff_t>(closest) + 1);
+    }
+    return merged;
+}
+
 Reduced reduce(const SpectrumFrame& frame, std::size_t maxBins, double fromHz, double toHz) {
     Reduced out;
     const std::size_t total = frame.binsDbfs.size();
@@ -604,6 +633,10 @@ enum FrameFlags : std::uint8_t {
     kDetail = 1U << 2U,
     kHasDetail = 1U << 3U,
 };
+constexpr unsigned kDetailShift = 4U;
+constexpr unsigned kDetailIndexMask = 0x3U;   // a detail frame: its window
+constexpr unsigned kDetailWindowsMask = 0xFU; // an overview: windows with detail
+static_assert(kMaxDetailWindows <= kDetailIndexMask + 1);
 
 enum class LevelEncoding : std::uint8_t {
     Raw = 0,
@@ -668,6 +701,14 @@ Message encodeFrame(const QuantisedFrame& frame, bool compress) {
     }
     if (frame.hasDetail) {
         flags |= kHasDetail;
+    }
+    // The upper four bits: which window a detail frame is, or which windows
+    // an overview has detail for. They were zero before there was more than
+    // one window, which reads as "the first" either way.
+    if (frame.detail) {
+        flags |= static_cast<std::uint8_t>((frame.detailIndex & kDetailIndexMask) << kDetailShift);
+    } else if (frame.hasDetail) {
+        flags |= static_cast<std::uint8_t>((frame.detailMask & kDetailWindowsMask) << kDetailShift);
     }
     sweeps::writeU8(out, flags);
     sweeps::writeF64(out, frame.startHz);
@@ -752,6 +793,14 @@ Result<QuantisedFrame> decodeFrame(const Message& message) {
     frame.keyframe = (flags & kKeyframe) != 0;
     frame.detail = (flags & kDetail) != 0;
     frame.hasDetail = (flags & kHasDetail) != 0;
+    if (frame.detail) {
+        frame.detailIndex = static_cast<std::uint8_t>((flags >> kDetailShift) & kDetailIndexMask);
+    } else if (frame.hasDetail) {
+        frame.detailMask = static_cast<std::uint8_t>((flags >> kDetailShift) & kDetailWindowsMask);
+        if (frame.detailMask == 0) {
+            frame.detailMask = 1; // a node from before several windows
+        }
+    }
 
     if (count > kMaxMessageBytes || dataBytes > in.remaining() ||
         static_cast<std::uint64_t>(frame.patchOffset) + count > frame.gridBins) {

@@ -423,7 +423,7 @@ private:
             return false;
         }
         if (got < 0) {
-            return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
+            return errno == EAGAIN || errno == EINTR;
         }
         std::size_t sent = 0;
         while (sent < static_cast<std::size_t>(got)) {

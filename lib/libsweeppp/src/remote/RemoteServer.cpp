@@ -13,6 +13,7 @@
 #include "sweeppp/plugin/PluginHost.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -278,8 +279,8 @@ private:
         std::size_t maxBins = 4096;
         bool compress = true;
         bool partials = true;
-        double viewFromHz = 0.0;
-        double viewToHz = 0.0;
+        /// The parts of the span the client is looking at; none for all of it.
+        std::vector<ViewWindow> views;
     };
 
     void readLoop() {
@@ -412,11 +413,26 @@ private:
                     1 << 20));
                 m_prefs.compress = control["compress"].value_or(m_prefs.compress);
                 m_prefs.partials = control["partials"].value_or(m_prefs.partials);
-                const double viewFromHz = control["view_from"].value_or(0.0);
-                const double viewToHz = control["view_to"].value_or(0.0);
-                const bool window = std::isfinite(viewFromHz) && std::isfinite(viewToHz);
-                m_prefs.viewFromHz = window ? viewFromHz : 0.0;
-                m_prefs.viewToHz = window ? viewToHz : 0.0;
+                // `views` from a client that can show several windows, each a
+                // [from, to] pair; `view_from`/`view_to` from one that sends
+                // one. mergeViews drops what is not a window and keeps the
+                // count within what a frame can number.
+                std::vector<ViewWindow> views;
+                if (const ::toml::array* list = control["views"].as_array()) {
+                    for (const ::toml::node& entry : *list) {
+                        const ::toml::array* pair = entry.as_array();
+                        if (pair == nullptr || pair->size() != 2 ||
+                            views.size() >= kMaxDetailWindows * 4) {
+                            continue;
+                        }
+                        views.push_back(
+                            {.fromHz = (*pair)[0].value_or(0.0), .toHz = (*pair)[1].value_or(0.0)});
+                    }
+                } else {
+                    views.push_back({.fromHz = control["view_from"].value_or(0.0),
+                                     .toHz = control["view_to"].value_or(0.0)});
+                }
+                m_prefs.views = mergeViews(std::move(views));
             }
             resync();
             return;
@@ -582,7 +598,12 @@ private:
         // What the client holds of each grid, so a frame can be sent as the
         // bins that changed.
         Stream overviewStream;
-        Stream detailStream;
+        std::array<Stream, kMaxDetailWindows> detailStreams;
+        const auto resetDetails = [&] {
+            for (Stream& stream : detailStreams) {
+                stream.reset();
+            }
+        };
 
         std::optional<AcquisitionConfig> configSent;
         std::uint32_t configGeneration = 0;
@@ -614,7 +635,7 @@ private:
             if (m_resync.exchange(false)) {
                 configSent.reset();
                 overviewStream.reset();
-                detailStream.reset();
+                resetDetails();
                 lastSent.reset();
                 lastPassSent.reset();
             }
@@ -666,7 +687,7 @@ private:
                 send(tomlMessage(MessageType::Config, config));
                 configSent = frame->config;
                 overviewStream.reset();
-                detailStream.reset();
+                resetDetails();
             }
 
             lastSent = frame;
@@ -674,23 +695,30 @@ private:
                 lastPassSent = frame;
             }
 
-            // The zoom window, at up to the node's resolution, when the client
-            // is looking at a part of the span and the overview is coarser
-            // than the spectrum there. Cut from the same frame as the overview
-            // and sent just before it, so the client lays the two together.
+            // Each zoom window, at up to the node's resolution, when the
+            // client is looking at a part of the span and the overview is
+            // coarser than the spectrum there. Cut from the same frame as the
+            // overview and sent just before it, so the client lays them
+            // together. A client with several panels has a window for each.
             const double frameSpanHz =
                 frame->binWidthHz * static_cast<double>(frame->binsDbfs.size());
             const Reduced overview = reduce(*frame, prefs.maxBins);
-            std::optional<Reduced> detail;
-            if (prefs.viewToHz > prefs.viewFromHz &&
-                prefs.viewToHz - prefs.viewFromHz < frameSpanHz * 0.9) {
-                Reduced cropped = reduce(*frame, prefs.maxBins, prefs.viewFromHz, prefs.viewToHz);
-                if (!cropped.levels.empty() && cropped.binWidthHz < overview.binWidthHz * 0.75) {
-                    detail = std::move(cropped);
+            std::array<std::optional<Reduced>, kMaxDetailWindows> details;
+            std::uint8_t detailMask = 0;
+            for (std::size_t i = 0; i < kMaxDetailWindows; ++i) {
+                if (i < prefs.views.size() &&
+                    prefs.views[i].toHz - prefs.views[i].fromHz < frameSpanHz * 0.9) {
+                    Reduced cropped =
+                        reduce(*frame, prefs.maxBins, prefs.views[i].fromHz, prefs.views[i].toHz);
+                    if (!cropped.levels.empty() &&
+                        cropped.binWidthHz < overview.binWidthHz * 0.75) {
+                        details[i] = std::move(cropped);
+                        detailMask |= static_cast<std::uint8_t>(1U << i);
+                    }
                 }
-            }
-            if (!detail) {
-                detailStream.reset();
+                if (!details[i]) {
+                    detailStreams[i].reset();
+                }
             }
 
             const auto stamp = [&](QuantisedFrame& out) {
@@ -706,11 +734,15 @@ private:
             };
 
             bool detailSent = false;
-            if (detail) {
-                std::optional<QuantisedFrame> out = detailStream.encode(*detail, nowNs);
+            for (std::size_t i = 0; i < kMaxDetailWindows; ++i) {
+                if (!details[i]) {
+                    continue;
+                }
+                std::optional<QuantisedFrame> out = detailStreams[i].encode(*details[i], nowNs);
                 if (out) {
                     stamp(*out);
                     out->detail = true;
+                    out->detailIndex = static_cast<std::uint8_t>(i);
                     send(encodeFrame(*out, prefs.compress));
                     detailSent = true;
                 }
@@ -727,7 +759,8 @@ private:
                 out = overviewStream.emptyPatch(overview);
             }
             stamp(*out);
-            out->hasDetail = detail.has_value();
+            out->hasDetail = detailMask != 0;
+            out->detailMask = detailMask;
 
             m_inFlight.fetch_add(1);
             send(encodeFrame(*out, prefs.compress));
