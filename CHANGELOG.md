@@ -7,6 +7,11 @@ What changed in each release of Sweep++. The app shows the new entries as
 
 ### New
 
+- **A zoom window per panel on a remote node.** Panels zoomed into different
+  parts of the span each get the node's own resolution, up to four windows;
+  before, they shared one window from the lowest to the highest, and two
+  narrow views far apart got little detail. Works with nodes and desktops not
+  yet updated, which keep the single window.
 - **PlutoSDR.** The ADALM-PLUTO, over USB or by network address.
 - **Network devices.** Device → Connect to network device adds a PlutoSDR on
   the network, and keeps it listed under Network.

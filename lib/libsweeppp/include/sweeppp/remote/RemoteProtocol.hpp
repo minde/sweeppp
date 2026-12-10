@@ -219,10 +219,37 @@ struct QuantisedFrame {
     /// On an overview frame: a detail grid belongs with it, so the client
     /// overlays its latest one. Clear means the client draws the overview only.
     bool hasDetail = false;
+    /// On a detail frame: which of the client's zoom windows it is, below
+    /// kMaxDetailWindows. A client with several panels open on different parts
+    /// of the span has one window each.
+    std::uint8_t detailIndex = 0;
+    /// On an overview frame with `hasDetail`: a bit per zoom window that has a
+    /// detail grid belonging with it. A node from before several windows sets
+    /// none, which decodes as the first window alone.
+    std::uint8_t detailMask = 0;
     /// Bin width of the spectrum on the node before reduction -- the finest the
     /// client could ever be sent, which sets the grid it publishes.
     double sourceBinWidthHz = 0.0;
 };
+
+/// The most zoom windows a node serves one client at once.
+inline constexpr std::size_t kMaxDetailWindows = 4;
+
+/// A part of the span a client is looking at.
+struct ViewWindow {
+    double fromHz = 0.0;
+    double toHz = 0.0;
+
+    [[nodiscard]] bool operator==(const ViewWindow&) const = default;
+};
+
+/// The windows a client asks a node for, from the ranges its panels show:
+/// in frequency order, with empty and non-finite ones dropped, overlapping and
+/// touching ones joined, and -- while there are more than `limit` -- the two
+/// with the smallest gap between them joined, since that costs the least
+/// detail spent on what nobody is looking at.
+[[nodiscard]] std::vector<ViewWindow> mergeViews(std::vector<ViewWindow> views,
+                                                 std::size_t limit = kMaxDetailWindows);
 
 /// Paints `src` (a uniform grid) onto `dst` (another), each destination bin
 /// taking the highest source bin it overlaps -- peak-keeping in both

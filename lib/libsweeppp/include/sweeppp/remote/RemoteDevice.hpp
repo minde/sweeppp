@@ -8,6 +8,7 @@
 #include "sweeppp/remote/RemoteProtocol.hpp"
 #include "sweeppp/sdr/ISdrDevice.hpp"
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <map>
@@ -89,6 +90,13 @@ public:
     /// rather than the overview's widened bins. Cheap to call every UI frame:
     /// the link sends it only once it has been steady for a moment.
     void setView(double fromHz, double toHz);
+
+    /// The same for several windows at once: one per panel, when the panels
+    /// show different parts of the span. Overlapping ones are joined, and so
+    /// are the nearest when there are more than a node serves
+    /// (kMaxDetailWindows). A node from before several windows gets the one
+    /// range that covers them all.
+    void setViews(std::vector<ViewWindow> views);
 
     /// Whether this client wants frames: set by `run` and `attach`, cleared by
     /// `stopRun`, `detach`, and a run the node could not start.
@@ -174,10 +182,8 @@ private:
     bool m_partials = true;
 
     // The zoom window (guarded by m_mutex); sent once it stops moving.
-    double m_viewFromHz = 0.0;
-    double m_viewToHz = 0.0;
-    double m_viewSentFromHz = 0.0;
-    double m_viewSentToHz = 0.0;
+    std::vector<ViewWindow> m_views;
+    std::vector<ViewWindow> m_viewsSent;
     std::uint64_t m_viewChangedNs = 0;
 
     /// One grid as the node last described it: the overview, or the detail.
@@ -197,7 +203,7 @@ private:
     // Decoding state; touched only by the link thread.
     std::map<std::uint32_t, AcquisitionConfig> m_configs;
     Grid m_overview;
-    Grid m_detail;
+    std::array<Grid, kMaxDetailWindows> m_details;
     std::uint64_t m_sequence = 0;
 
     std::mutex m_sinkMutex;
