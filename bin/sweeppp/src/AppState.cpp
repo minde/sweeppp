@@ -842,7 +842,7 @@ Status AppState::startRemote(remote::RemoteDevice& node) {
 
     const std::optional<Profile> running = node.nodeProfile();
     Status sent = node.nodeRunning() && running && sameRun(*running, wanted) ? node.attach()
-                                                                              : node.run(wanted);
+                                                                             : node.run(wanted);
     if (!sent) {
         setError(sent.error().describe());
         return sent;

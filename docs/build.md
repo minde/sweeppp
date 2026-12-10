@@ -252,7 +252,7 @@ Windows builds are experimental. The only tested recipe is the CI job in
 
 - uses MSVC;
 - installs `fftw3`, `glfw3`, `pkgconf` and `curl` from vcpkg;
-- installs `libhackrf`, `rtl-sdr` and `libiio-c` from conda-forge, which also
+- installs `libhackrf`, `rtl-sdr` and `libiio-devel` from conda-forge, which also
   brings libusb and libxml2;
 - unpacks libbladeRF from Nuand's Windows installer;
 - writes `.pc` files for the libraries that don't ship one, and configures with

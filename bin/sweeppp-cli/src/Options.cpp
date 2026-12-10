@@ -31,11 +31,20 @@ Result<std::uint64_t> parseByteSize(std::string_view text) {
     double multiplier = 1.0;
     if (!cleaned.empty()) {
         switch (cleaned.back()) {
-        case 'K': multiplier = 1024.0; break;
-        case 'M': multiplier = 1024.0 * 1024.0; break;
-        case 'G': multiplier = 1024.0 * 1024.0 * 1024.0; break;
-        case 'T': multiplier = 1024.0 * 1024.0 * 1024.0 * 1024.0; break;
-        default: break;
+        case 'K':
+            multiplier = 1024.0;
+            break;
+        case 'M':
+            multiplier = 1024.0 * 1024.0;
+            break;
+        case 'G':
+            multiplier = 1024.0 * 1024.0 * 1024.0;
+            break;
+        case 'T':
+            multiplier = 1024.0 * 1024.0 * 1024.0 * 1024.0;
+            break;
+        default:
+            break;
         }
         if (multiplier != 1.0) {
             cleaned.pop_back();
@@ -445,7 +454,8 @@ Result<Options> parseArguments(int argc, char** argv) {
             if (!value) {
                 return std::unexpected(value.error());
             }
-            options.recordBins = static_cast<std::uint32_t>(std::clamp<std::int64_t>(*value, 256, 1 << 20));
+            options.recordBins =
+                static_cast<std::uint32_t>(std::clamp<std::int64_t>(*value, 256, 1 << 20));
         } else if (argument == "--state-file") {
             auto value = stringValue();
             if (!value) {

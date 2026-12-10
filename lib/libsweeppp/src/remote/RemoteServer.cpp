@@ -20,7 +20,6 @@
 #include <cstring>
 #include <format>
 
-
 #if !defined(_WIN32)
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -167,8 +166,7 @@ private:
 class Server::Session : public std::enable_shared_from_this<Server::Session> {
 public:
     Session(Server& server, std::unique_ptr<Connection> connection)
-        : m_server(server), m_connection(std::move(connection)),
-          m_peer(m_connection->peerName()) {}
+        : m_server(server), m_connection(std::move(connection)), m_peer(m_connection->peerName()) {}
 
     ~Session() { close(); }
 
@@ -523,8 +521,7 @@ private:
             out.gridBins = static_cast<std::uint32_t>(reduced.levels.size());
 
             const bool sameGrid = shadow.size() == reduced.levels.size() &&
-                                  startHz == reduced.startHz &&
-                                  binWidthHz == reduced.binWidthHz;
+                                  startHz == reduced.startHz && binWidthHz == reduced.binWidthHz;
             const bool keyframe = !sameGrid || nowNs - lastKeyframeNs >= kKeyframeIntervalNs;
             out.originDb = keyframe ? chooseOrigin(reduced.levels) : origin;
             quantise(reduced.levels, out.originDb, quantised);
@@ -645,8 +642,7 @@ private:
             const bool windowFull = m_inFlight.load() >= kFramesInFlight;
             if (windowFull && frame) {
                 m_windowWaits.fetch_add(1, std::memory_order_relaxed);
-                m_server.m_tap->waitFor(snapshot.generation,
-                                        std::chrono::steady_clock::now() + 1s);
+                m_server.m_tap->waitFor(snapshot.generation, std::chrono::steady_clock::now() + 1s);
                 continue;
             }
             if (!frame || nowNs < dueNs) {
@@ -687,8 +683,7 @@ private:
             if (prefs.viewToHz > prefs.viewFromHz &&
                 prefs.viewToHz - prefs.viewFromHz < frameSpanHz * 0.9) {
                 Reduced cropped = reduce(*frame, prefs.maxBins, prefs.viewFromHz, prefs.viewToHz);
-                if (!cropped.levels.empty() &&
-                    cropped.binWidthHz < overview.binWidthHz * 0.75) {
+                if (!cropped.levels.empty() && cropped.binWidthHz < overview.binWidthHz * 0.75) {
                     detail = std::move(cropped);
                 }
             }
@@ -1132,8 +1127,8 @@ Status Server::setParameterLocked(const std::string& key, const SdrValue& value)
     }
     Status applied = m_device->setParameter(key, value);
     if (applied) {
-        auto existing = std::ranges::find_if(m_run.deviceParameters,
-                                             [&key](const auto& entry) { return entry.first == key; });
+        auto existing = std::ranges::find_if(
+            m_run.deviceParameters, [&key](const auto& entry) { return entry.first == key; });
         const SdrValue stored = m_device->getParameter(key).value_or(value);
         if (existing != m_run.deviceParameters.end()) {
             existing->second = stored;
@@ -1158,10 +1153,9 @@ void Server::beginRecordingLocked() {
     const std::filesystem::path path =
         m_options.recordDirectory /
         std::format("sweeppp-{}.sweeps", formatWallClockCompact(wallClockNs()));
-    auto recorder =
-        session::SessionRecorder::create(path, session::RecorderConfig{
-                                                   {.binsPerLine = m_options.recordBinsPerLine,
-                                                    .sessionName = "remote"}});
+    auto recorder = session::SessionRecorder::create(
+        path, session::RecorderConfig{
+                  {.binsPerLine = m_options.recordBinsPerLine, .sessionName = "remote"}});
     if (!recorder) {
         logWarn("remote", "not recording: {}", recorder.error().describe());
         return;
@@ -1243,10 +1237,8 @@ void Server::pruneRecordings() {
 
     const auto now = std::filesystem::file_time_type::clock::now();
     for (const Entry& entry : files) {
-        const double ageSeconds =
-            std::chrono::duration<double>(now - entry.modified).count();
-        const bool overSize =
-            m_options.recordKeepBytes != 0 && total > m_options.recordKeepBytes;
+        const double ageSeconds = std::chrono::duration<double>(now - entry.modified).count();
+        const bool overSize = m_options.recordKeepBytes != 0 && total > m_options.recordKeepBytes;
         const bool tooOld =
             m_options.recordKeepSeconds > 0.0 && ageSeconds > m_options.recordKeepSeconds;
         if (!overSize && !tooOld) {
@@ -1284,8 +1276,8 @@ void Server::persistRun() {
     out.insert_or_assign("protocol", static_cast<std::int64_t>(kProtocolVersion));
     out.insert_or_assign("server", std::string(versionString()));
     out.insert_or_assign("compression", compressionAvailable());
-    out.insert_or_assign("fft_backend",
-                         std::string(m_backend != nullptr ? m_backend->name() : std::string_view{}));
+    out.insert_or_assign(
+        "fft_backend", std::string(m_backend != nullptr ? m_backend->name() : std::string_view{}));
 
     const std::lock_guard lock(m_engineMutex);
     if (!m_device) {
@@ -1340,8 +1332,7 @@ void Server::persistRun() {
     }
     out.insert_or_assign("values", std::move(values));
     out.insert_or_assign("selected_rx_port", std::string(m_device->selectedRxPort()));
-    out.insert_or_assign("recording",
-                         m_recorder ? m_recorder->path().string() : std::string{});
+    out.insert_or_assign("recording", m_recorder ? m_recorder->path().string() : std::string{});
     return out;
 }
 

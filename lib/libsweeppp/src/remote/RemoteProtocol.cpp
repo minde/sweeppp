@@ -48,7 +48,6 @@ template <typename To, typename From>
     }
 }
 
-
 constexpr std::size_t kHeaderBytes = 8;
 
 void putU32(std::byte* out, std::uint32_t value) {
@@ -126,8 +125,10 @@ Status Connection::send(const Message&) {
 Result<std::optional<Message>> Connection::receive(std::chrono::milliseconds) {
     return fail(ErrorCode::Unavailable, "not connected");
 }
-void Connection::shutdown() noexcept {}
-void Connection::limitUnsentBytes(int) noexcept {}
+void Connection::shutdown() noexcept {
+}
+void Connection::limitUnsentBytes(int) noexcept {
+}
 std::string Connection::peerName() const {
     return {};
 }
@@ -521,7 +522,8 @@ Reduced reduce(const SpectrumFrame& frame, std::size_t maxBins, double fromHz, d
     if (toHz > fromHz && toHz > 0.0) {
         const double lo = (fromHz - frame.startHz) / frame.binWidthHz;
         const double hi = (toHz - frame.startHz) / frame.binWidthHz;
-        first = static_cast<std::size_t>(std::clamp(std::floor(lo), 0.0, static_cast<double>(total)));
+        first =
+            static_cast<std::size_t>(std::clamp(std::floor(lo), 0.0, static_cast<double>(total)));
         last = static_cast<std::size_t>(std::clamp(std::ceil(hi), 0.0, static_cast<double>(total)));
         if (last <= first) {
             first = 0;
@@ -530,7 +532,8 @@ Reduced reduce(const SpectrumFrame& frame, std::size_t maxBins, double fromHz, d
     }
 
     const std::size_t span = last - first;
-    const std::size_t factor = maxBins == 0 ? 1 : std::max<std::size_t>(1, (span + maxBins - 1) / maxBins);
+    const std::size_t factor =
+        maxBins == 0 ? 1 : std::max<std::size_t>(1, (span + maxBins - 1) / maxBins);
     const std::size_t count = (span + factor - 1) / factor;
 
     out.startHz = frame.startHz + frame.binWidthHz * static_cast<double>(first);
@@ -689,8 +692,7 @@ Message encodeFrame(const QuantisedFrame& frame, bool compress) {
         const uLong sourceBytes = toZlibSize<uLong>(delta.size());
         uLongf bound = compressBound(sourceBytes);
         std::vector<Bytef> deflated(bound);
-        if (compress2(deflated.data(), &bound, delta.data(), sourceBytes, 6) ==
-                Z_OK &&
+        if (compress2(deflated.data(), &bound, delta.data(), sourceBytes, 6) == Z_OK &&
             bound < delta.size()) {
             sweeps::writeU8(out, static_cast<std::uint8_t>(LevelEncoding::DeltaDeflate));
             sweeps::writeU32(out, static_cast<std::uint32_t>(bound));
@@ -718,7 +720,7 @@ Result<QuantisedFrame> decodeFrame(const Message& message) {
     do {                                                                                           \
         auto value_ = in.call();                                                                   \
         if (!value_) {                                                                             \
-            return fail(ErrorCode::ProtocolError, "truncated frame");                                    \
+            return fail(ErrorCode::ProtocolError, "truncated frame");                              \
         }                                                                                          \
         target = *value_;                                                                          \
     } while (false)
@@ -920,9 +922,8 @@ SdrDeviceInfo deviceInfoFromToml(const ::toml::table& table) {
 
     ::toml::array values;
     for (const SdrEnumValue& value : parameter.enumValues) {
-        values.push_back(::toml::table{{"value", value.value},
-                                       {"label", value.label},
-                                       {"description", value.description}});
+        values.push_back(::toml::table{
+            {"value", value.value}, {"label", value.label}, {"description", value.description}});
     }
     out.insert_or_assign("enum_values", std::move(values));
 
@@ -959,10 +960,10 @@ SdrParameter parameterFromToml(const ::toml::table& table) {
     if (const auto* values = table["enum_values"].as_array()) {
         for (const ::toml::node& node : *values) {
             if (const auto* entry = node.as_table()) {
-                parameter.enumValues.push_back(SdrEnumValue{.value = getS(*entry, "value"),
-                                                            .label = getS(*entry, "label"),
-                                                            .description =
-                                                                getS(*entry, "description")});
+                parameter.enumValues.push_back(
+                    SdrEnumValue{.value = getS(*entry, "value"),
+                                 .label = getS(*entry, "label"),
+                                 .description = getS(*entry, "description")});
             }
         }
     }

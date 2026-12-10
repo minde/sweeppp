@@ -283,14 +283,16 @@ jobs:
       #
       # librtlsdr and libiio go into the same environment, so that there is
       # one libusb-1.0.dll: the one every radio library loads, and the one the
-      # Fobos plugin -- which calls libusb itself -- links against. libiio-c
-      # rather than libiio, which adds the Python bindings.
+      # Fobos plugin -- which calls libusb itself -- links against.
+      # libiio-devel rather than libiio, which adds the Python bindings: since
+      # build 3 of 0.26 conda-forge keeps iio.h and the import library there,
+      # and libiio-c, which it depends on, is the DLL alone.
       - name: libhackrf, librtlsdr and libiio (conda-forge)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           & "$env:CONDA\Scripts\conda.exe" create -y -p C:\sweeppp-hackrf `
-            -c conda-forge --override-channels libhackrf=2026.01.3 rtl-sdr=2.0.3 libiio-c=0.26
+            -c conda-forge --override-channels libhackrf=2026.01.3 rtl-sdr=2.0.3 libiio-devel=0.26
           Get-ChildItem -Recurse C:\sweeppp-hackrf\Library\bin -Filter *.dll |
             ForEach-Object { $_.FullName }
 

@@ -230,12 +230,11 @@ void RemoteDevice::adoptWelcome(const ::toml::table& welcome) {
     }
     // On a reconnect the list is almost always the same radio's, and the UI
     // may hold a span into the old one: only replace it when it changed.
-    const bool changed =
-        parameters.size() != m_serverParameters.size() ||
-        !std::ranges::equal(parameters, m_serverParameters,
-                            [](const SdrParameter& a, const SdrParameter& b) {
-                                return a.key == b.key && a.type == b.type;
-                            });
+    const bool changed = parameters.size() != m_serverParameters.size() ||
+                         !std::ranges::equal(parameters, m_serverParameters,
+                                             [](const SdrParameter& a, const SdrParameter& b) {
+                                                 return a.key == b.key && a.type == b.type;
+                                             });
 
     m_sampleRates.clear();
     if (const auto* rates = welcome["sample_rates"].as_array()) {
@@ -254,8 +253,7 @@ void RemoteDevice::adoptWelcome(const ::toml::table& welcome) {
     }
     m_retuneSettle = welcome["retune_settle"].value_or(0.0);
     m_deliverySamples = welcome["delivery_samples"].value_or(0.0);
-    m_nativeFormat =
-        static_cast<SampleFormat>(welcome["native_format"].value_or(std::int64_t{0}));
+    m_nativeFormat = static_cast<SampleFormat>(welcome["native_format"].value_or(std::int64_t{0}));
     m_serverCompresses = welcome["compression"].value_or(false);
     if (!(m_serverCompresses && compressionAvailable())) {
         m_compress = false;
@@ -373,8 +371,8 @@ Status RemoteDevice::setParameter(std::string_view key, const SdrValue& value) {
             } else if (key == kMaxBinsKey) {
                 m_maxBins = asInt(*coerced, m_maxBins);
             } else if (key == kCompressKey) {
-                m_compress = asBool(*coerced, m_compress) && m_serverCompresses &&
-                             compressionAvailable();
+                m_compress =
+                    asBool(*coerced, m_compress) && m_serverCompresses && compressionAvailable();
             } else if (key == kPartialsKey) {
                 m_partials = asBool(*coerced, m_partials);
             }
@@ -486,17 +484,19 @@ std::vector<ISdrDevice::HealthReading> RemoteDevice::healthReadings() const {
                                 .maximum = 2000.0F,
                                 .alarm = rtt > 3000.0});
 
-    out.push_back(HealthReading{
-        .label = "Node", .value = !running ? "stopped" : sweeping ? "sweeping" : "fixed tune"});
+    out.push_back(HealthReading{.label = "Node",
+                                .value = !running   ? "stopped"
+                                         : sweeping ? "sweeping"
+                                                    : "fixed tune"});
 
     if (running) {
         const double coverage = telemetry["coverage"].value_or(0.0);
         const double drops = telemetry["drop_fraction"].value_or(0.0);
         const double rate = telemetry["sweep_rate"].value_or(0.0);
         if (sweeping) {
-            out.push_back(HealthReading{.label = "Node sweep rate",
-                                        .value = std::format("{}/s",
-                                                             toml_util::formatFrequencyShort(rate))});
+            out.push_back(
+                HealthReading{.label = "Node sweep rate",
+                              .value = std::format("{}/s", toml_util::formatFrequencyShort(rate))});
             out.push_back(HealthReading{.label = "Node pass coverage",
                                         .value = std::format("{:.0f} %", coverage * 100.0),
                                         .numeric = static_cast<float>(coverage * 100.0),
@@ -514,9 +514,7 @@ std::vector<ISdrDevice::HealthReading> RemoteDevice::healthReadings() const {
 
     out.push_back(HealthReading{
         .label = "Node recording",
-        .value = recording.empty()
-                     ? "off"
-                     : std::filesystem::path(recording).filename().string()});
+        .value = recording.empty() ? "off" : std::filesystem::path(recording).filename().string()});
 
     if (const auto* health = telemetry["health"].as_table()) {
         for (const auto& [label, node] : *health) {
@@ -542,8 +540,7 @@ Status RemoteDevice::run(const Profile& profile) {
     }
     Profile sent = profile;
     // The link's own settings stay here; the node's radio has no such keys.
-    std::erase_if(sent.deviceParameters,
-                  [](const auto& entry) { return isLinkKey(entry.first); });
+    std::erase_if(sent.deviceParameters, [](const auto& entry) { return isLinkKey(entry.first); });
     {
         const std::lock_guard lock(m_mutex);
         m_lastRun = sent;
@@ -826,9 +823,8 @@ void RemoteDevice::handleFrame(const QuantisedFrame& frame) {
     const std::vector<float> overview = m_overview.dequantised();
     const double spanHz = m_overview.binWidthHz * static_cast<double>(overview.size());
     const double publishedBinWidthHz =
-        frame.sourceBinWidthHz > 0.0
-            ? std::max(frame.sourceBinWidthHz, spanHz / kPublishedBinsCap)
-            : m_overview.binWidthHz;
+        frame.sourceBinWidthHz > 0.0 ? std::max(frame.sourceBinWidthHz, spanHz / kPublishedBinsCap)
+                                     : m_overview.binWidthHz;
 
     if (publishedBinWidthHz >= m_overview.binWidthHz * 0.999) {
         // The overview already carries all the node has: nothing to lay over.

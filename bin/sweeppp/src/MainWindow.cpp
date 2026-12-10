@@ -3,8 +3,6 @@
 
 #include "MainWindow.hpp"
 
-#include <sweeppp/remote/RemoteDevice.hpp>
-
 #include "BarChrome.hpp"
 #include "ContributionOverlay.hpp"
 #include "FileDialog.hpp"
@@ -24,6 +22,7 @@
 #include <sweeppp/core/Toml.hpp>
 #include <sweeppp/core/Version.hpp>
 #include <sweeppp/plugin/PluginHost.hpp>
+#include <sweeppp/remote/RemoteDevice.hpp>
 
 namespace sweeppp::ui {
 namespace {
