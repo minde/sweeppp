@@ -215,8 +215,11 @@ allows the `tailscale0` interface.
 
 ### 5.3 Build Sweep++ on the node (Ubuntu)
 
-There is no prebuilt package of this fork, so build it on the node. Ubuntu
-24.04 needs GCC 14, because the code uses C++23:
+There is no prebuilt package of this fork, so build it on the node. Any Linux
+with GCC 14 or newer will do, because the code uses C++23; the
+[quick start](quickstart.md) has the package lists for Debian, Ubuntu and
+Arch. The commands below are for Ubuntu 24.04, whose default compiler is
+older, so they install GCC 14 beside it:
 
 ```sh
 sudo apt update
@@ -229,7 +232,6 @@ git clone https://github.com/minde/sweeppp.git /opt/sweeppp
 cd /opt/sweeppp
 
 CC=gcc-14 CXX=g++-14 cmake --preset headless \
-    -DSWEEPPP_CHANNEL=release \
     -DSWEEPPP_WITH_BLADERF=OFF -DSWEEPPP_WITH_RTLSDR=OFF \
     -DSWEEPPP_WITH_PLUTO=OFF -DSWEEPPP_WITH_FOBOS=OFF \
     -DSWEEPPP_WITH_UPDATE_CHECK=OFF
@@ -240,8 +242,7 @@ cmake --build --preset headless
 
 - **`headless`** builds no GUI, so no GTK, GLFW or OpenGL is needed on the
   node.
-- **`SWEEPPP_CHANNEL=release`** keeps the node's settings in `~/.config/sweeppp`
-  rather than `~/.config/sweeppp-nightly`.
+- The node keeps its settings in `~/.config/sweeppp`.
 - Turn the `SWEEPPP_WITH_*` options back on for radios you actually have.
 - The binary runs from the build tree. It finds its plugins next to itself, so
   there is nothing to install.
