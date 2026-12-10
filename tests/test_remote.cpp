@@ -427,9 +427,22 @@ TEST_CASE("remote: a node streams its sweep to a client, end to end") {
         const int before = detailIn(lowHz, highHz);
         const std::size_t coarseBins = gridBins;
         REQUIRE(before > 0);
+        // Counted again until the detail is there, not once after a fixed
+        // wait. The view takes effect on the node some passes after it is
+        // asked for, and passes already on their way still carry the overview;
+        // how many is a matter of how far behind the machine is running, and
+        // on a starved one no fixed wait covers it.
+        const auto detailReaching = [&](double fromHz, double toHz, const auto& enough) {
+            int distinct = 0;
+            (void)waitUntil(90s, [&] {
+                distinct = detailIn(fromHz, toHz);
+                return enough(distinct);
+            });
+            return distinct;
+        };
         (*device)->setView(lowHz, highHz);
-        std::this_thread::sleep_for(1500ms);
-        const int after = detailIn(lowHz, highHz);
+        const int after =
+            detailReaching(lowHz, highHz, [&](int distinct) { return distinct > before * 2; });
         INFO("distinct neighbours in the window: before ", before, ", after ", after);
         CHECK(after > before * 2);
         CHECK(gridBins == coarseBins);
@@ -439,10 +452,16 @@ TEST_CASE("remote: a node streams its sweep to a client, end to end") {
         REQUIRE(firstBefore > 0);
         REQUIRE(secondBefore > 0);
         (*device)->setViews({{90.3e6, 91.7e6}, {88.3e6, 89.7e6}});
-        std::this_thread::sleep_for(1500ms);
-        const int firstAfter = detailIn(88.3e6, 89.7e6);
-        const int secondAfter = detailIn(90.3e6, 91.7e6);
-        const int gapAfter = detailIn(89.8e6, 90.2e6);
+        // The gap first: the single view before this one covered it, so its
+        // going coarse again is what says the two new views have replaced it.
+        // The two windows lie mostly inside the old view and would pass on
+        // passes that still carry it.
+        const int gapAfter =
+            detailReaching(89.8e6, 90.2e6, [&](int distinct) { return distinct <= gapBefore + 1; });
+        const int firstAfter = detailReaching(
+            88.3e6, 89.7e6, [&](int distinct) { return distinct * 2 > firstBefore * 3; });
+        const int secondAfter = detailReaching(
+            90.3e6, 91.7e6, [&](int distinct) { return distinct * 2 > secondBefore * 3; });
         INFO("first ", firstBefore, " -> ", firstAfter, ", second ", secondBefore, " -> ",
              secondAfter, ", between ", gapBefore, " -> ", gapAfter);
         // By half as much again at least. The overview here has a third of
